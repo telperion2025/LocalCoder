@@ -39,6 +39,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -51,7 +52,7 @@ from html.parser import HTMLParser
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 APP_NAME = "LocalCoder"
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.2.1"
 
 # --------------------------------------------------------------------------
 # Config
@@ -452,20 +453,32 @@ def build_messages(cfg, brief, doc_material, round_no, previous_errors):
 # --------------------------------------------------------------------------
 
 def _run(cmd, timeout_s, kill_on_timeout=True, cwd=None):
-    """Bounded subprocess run. Returns (exit_code, stdout+stderr, timed_out)."""
+    """Bounded subprocess run. Returns (exit_code, stdout+stderr, timed_out).
+    Children run in their own session and the whole group is killed on
+    timeout, so backgrounded orphans cannot outlive the watchdog."""
     try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True,
-            timeout=timeout_s, stdin=subprocess.DEVNULL, cwd=cwd,
-        )
-        combined = (proc.stdout or "") + (proc.stderr or "")
-        return proc.returncode, combined, False
-    except subprocess.TimeoutExpired as exc:
-        out = ((exc.stdout or b"").decode() if isinstance(exc.stdout, bytes)
-               else (exc.stdout or ""))
-        err = ((exc.stderr or b"").decode() if isinstance(exc.stderr, bytes)
-               else (exc.stderr or ""))
-        return 124, out + err, True
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, stdin=subprocess.DEVNULL, cwd=cwd,
+            start_new_session=True)
+        try:
+            out, err = proc.communicate(timeout=timeout_s)
+            return (proc.returncode, (out or "") + (err or ""), False)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.kill()
+            out, err = proc.communicate()
+
+            def _dec(x):
+                if isinstance(x, bytes):
+                    return x.decode("utf-8", errors="replace")
+                return x or ""
+
+            return 124, _dec(out) + _dec(err), True
+    except FileNotFoundError as exc:
+        return 127, f"command not found: {exc}", False
 
 
 def channel_lint(path, cfg):
@@ -638,22 +651,27 @@ class HarnessRun(threading.Thread):
         (final_content, transcript) or None if the phase was aborted."""
         deadline = time.time() + int(cfg["agent_phase_timeout_s"])
         budget = int(cfg["agent_max_tool_calls"])
+        warn = int(cfg["ctx_warning_tokens"])
+        warned = False
         calls = 0
         transcript = list(messages)
-        no_tools_yet = True
         while True:
             if self.stop_flag.is_set():
                 return None
-            if time.time() > deadline:
+            remaining = deadline - time.time()
+            if remaining <= 0:
                 self.log(f"AGENT PHASE TIMED OUT after "
                          f"{cfg['agent_phase_timeout_s']}s — the tool loop "
                          f"did not converge to a final reply.")
                 return None
-            tools = TOOLS_SPEC if (no_tools_yet and calls < budget) else None
+            # Clamp each chat call to the phase deadline so the bound is
+            # real: the phase cannot overrun by a whole chat_timeout_s.
+            per_call = max(60, min(int(cfg["chat_timeout_s"]),
+                                   int(remaining)))
+            tools = TOOLS_SPEC if calls < budget else None
             try:
                 outcome = self.chat_interruptible(cfg, transcript,
-                                                  int(cfg["chat_timeout_s"]),
-                                                  tools=tools)
+                                                  per_call, tools=tools)
             except Exception as exc:
                 self.log(f"MODEL CALL FAILED (agent phase): {exc}")
                 return None
@@ -663,7 +681,26 @@ class HarnessRun(threading.Thread):
             content, usage, tool_calls = outcome
             in_tok = usage.get("prompt_tokens", 0)
             out_tok = usage.get("completion_tokens", 0)
+            if in_tok > warn and not warned:
+                warned = True
+                self.log(f"WARNING: agent transcript already {in_tok} "
+                         f"tokens (> {warn}); keep tool outputs short.")
             if tool_calls:
+                if tools is None:
+                    # Budget exhausted: refuse execution loudly, do not
+                    # run hallucinated tool calls past the budget.
+                    self.log("agent: tool call REFUSED — tool budget "
+                             "exhausted; a final answer is required.")
+                    transcript.append({"role": "assistant",
+                                       "content": content or None,
+                                       "tool_calls": tool_calls})
+                    for tc in tool_calls:
+                        transcript.append(
+                            {"role": "tool", "tool_call_id": tc["id"],
+                             "content": "ERROR: the tool budget is "
+                             "exhausted; tools are no longer available. "
+                             "Reply with your final answer now."})
+                    continue
                 self.log(f"agent: {len(tool_calls)} tool call(s) "
                          f"({in_tok} in / {out_tok} out tokens)")
                 transcript.append({"role": "assistant",
@@ -689,7 +726,6 @@ class HarnessRun(threading.Thread):
                 if calls >= budget:
                     self.log(f"tool budget ({budget}) reached — "
                              "final reply without tools now.")
-                    no_tools_yet = False
                 continue
             # No tool calls: final reply.
             self.log(f"model returned {in_tok} in / {out_tok} out tokens "

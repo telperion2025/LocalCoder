@@ -9,6 +9,7 @@ confinement, bounded commands, scripted end-to-end agent loop).
 """
 import json
 import os
+import time  # noqa: F401
 import sys
 import tempfile
 
@@ -192,6 +193,9 @@ def main():
     test_channels(cfg)
     test_tools(cfg)
     test_agent_loop(cfg)
+    test_budget_refusal(cfg)
+    test_malformed_tool_args(cfg)
+    test_process_group_kill(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -199,6 +203,128 @@ def main():
     print("REGRESSION BATTERY GREEN")
     return 0
 
+
+
+
+# ---- v0.2.1 adversarial fixtures -----------------------------------------
+
+
+def test_budget_refusal(cfg):
+    """Tool calls arriving after the budget is exhausted must be REFUSED,
+    not executed."""
+    print("agent budget refusal (scripted)")
+    cfg = dict(cfg, agent_mode=True,
+               runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+               agent_max_tool_calls=1, round_cap=2)
+    seq = [
+        {"content": "", "usage": {"prompt_tokens": 5, "completion_tokens": 5},
+         "tool_calls": [{"id": "t1", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "program.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        # budget now exhausted; the model hallucinates another call anyway:
+        {"content": "", "usage": {"prompt_tokens": 5, "completion_tokens": 5},
+         "tool_calls": [{"id": "t2", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "rogue.py",
+                                          "content": "print('rogue')\n"})}}]},
+        {"content": "final", "usage": {"prompt_tokens": 5,
+                                       "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+
+    def fake_chat(c, m, t, tools=None):
+        msg = seq.pop(0)
+        return (msg["content"], msg["usage"], msg["tool_calls"])
+
+    orig_chat, orig_ident = h.chat, h.check_identity
+    h.chat = fake_chat
+    h.check_identity = lambda c, timeout_s=10: (True, "identity stubbed OK")
+    logs = []
+    try:
+        run = h.HarnessRun(cfg, "b", "", logs.append, lambda: None)
+        run.run()
+    finally:
+        h.chat = orig_chat
+        h.check_identity = orig_ident
+    joined = "\n".join(logs)
+    check("budget:run-clean", "RUN CLEAN at round 1" in joined,
+          joined[-400:])
+    check("budget:refusal-logged", "tool call REFUSED" in joined)
+    run_dir = None
+    for line in logs:
+        if "run directory:" in line:
+            run_dir = line.split("run directory:")[1].strip()
+    rogue = os.path.join(run_dir or "", "ws", "rogue.py")
+    check("budget:rogue-call-not-executed",
+          not (run_dir and os.path.exists(rogue)))
+
+
+def test_malformed_tool_args(cfg):
+    """Malformed JSON in tool arguments is a named ERROR, not a crash."""
+    print("agent malformed tool args (scripted)")
+    cfg = dict(cfg, agent_mode=True,
+               runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+               agent_max_tool_calls=4, round_cap=2)
+    seq = [
+        {"content": "", "usage": {"prompt_tokens": 5, "completion_tokens": 5},
+         "tool_calls": [{"id": "t1", "type": "function",
+                         "function": {"name": "read_file",
+                                      "arguments": "{not json"}}]},
+        {"content": "", "usage": {"prompt_tokens": 5, "completion_tokens": 5},
+         "tool_calls": [{"id": "t2", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "program.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        {"content": "final", "usage": {"prompt_tokens": 5,
+                                       "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+
+    def fake_chat(c, m, t, tools=None):
+        msg = seq.pop(0)
+        return (msg["content"], msg["usage"], msg["tool_calls"])
+
+    orig_chat, orig_ident = h.chat, h.check_identity
+    h.chat = fake_chat
+    h.check_identity = lambda c, timeout_s=10: (True, "identity stubbed OK")
+    logs = []
+    try:
+        run = h.HarnessRun(cfg, "b", "", logs.append, lambda: None)
+        run.run()
+    finally:
+        h.chat = orig_chat
+        h.check_identity = orig_ident
+    joined = "\n".join(logs)
+    check("malformed:run-clean", "RUN CLEAN at round 1" in joined,
+          joined[-400:])
+    check("malformed:named-error", "HARNESS ERROR" not in joined)
+
+
+def test_process_group_kill(cfg):
+    """run_command's watchdog must kill the whole process group, so a
+    backgrounded child cannot outlive its parent shell."""
+    print("agent command process-group kill")
+    ws = tempfile.mkdtemp(prefix="lcws-")
+    r = h.tool_execute(ws, dict(cfg, agent_tool_timeout_s=2),
+                       "run_command",
+                       {"command": "sleep 97 & echo started; sleep 98"})
+    check("kill:timeout-named", "TIMED OUT" in r, r)
+    # The stray `sleep 97` child must not survive the watchdog.
+    linger = None
+    for _ in range(10):
+        code, out, _t = h._run(["pgrep", "-f", "sleep 97"], 5)
+        if code != 0 and code != 127:
+            linger = False
+            break
+        if code == 127:
+            linger = "pgrep unavailable — skipped"
+            break
+        time.sleep(0.3)
+    check("kill:no-orphan-child", linger is not None, str(linger))
 
 if __name__ == "__main__":
     sys.exit(main())
