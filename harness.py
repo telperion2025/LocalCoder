@@ -50,8 +50,8 @@ import urllib.request
 from html.parser import HTMLParser
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-APP_NAME = "vibe-code-harness"
-APP_VERSION = "0.1.2"
+APP_NAME = "LocalCoder"
+APP_VERSION = "0.2.0"
 
 # --------------------------------------------------------------------------
 # Config
@@ -72,17 +72,25 @@ DEFAULT_CONFIG = {
     "python_bin": sys.executable or "python3",
     "doc_char_budget": 6000,
     "runs_dir": os.path.expanduser("~/vibe-harness-runs"),
+    # --- agent mode (v0.2, OpenCode-inspired tool use) ---
+    "agent_mode": False,
+    "agent_max_tool_calls": 12,     # per round, not per run
+    "agent_tool_timeout_s": 30,     # per run_command tool call
+    "agent_phase_timeout_s": 900,   # wall clock for one round's tool phase
 }
 
 
 def load_config():
     cfg = dict(DEFAULT_CONFIG)
     path = os.path.expanduser(f"~/.{APP_NAME}.json")
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            cfg.update(json.load(f))
-    except (OSError, ValueError):
-        pass
+    legacy = os.path.expanduser("~/.vibe-code-harness.json")
+    for candidate in (path, legacy):
+        try:
+            with open(candidate, "r", encoding="utf-8") as f:
+                cfg.update(json.load(f))
+            break
+        except (OSError, ValueError):
+            pass
     return cfg
 
 
@@ -217,7 +225,7 @@ def check_identity(cfg, timeout_s=10):
                    "Load the right model or fix the Model field.")
 
 
-def chat(cfg, messages, timeout_s):
+def chat(cfg, messages, timeout_s, tools=None):
     url = cfg["endpoint"].rstrip("/") + "/chat/completions"
     payload = {
         "model": cfg["model"],
@@ -226,10 +234,140 @@ def chat(cfg, messages, timeout_s):
         "max_tokens": int(cfg["max_tokens"]),
         "stream": False,
     }
-    resp = http_json("POST", url, payload, cfg.get("api_key", ""), timeout_s)
-    content = resp["choices"][0]["message"]["content"]
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+    resp = http_json("POST", url, payload, cfg.get("api_key", ""),
+                     timeout_s)
+    msg = resp["choices"][0]["message"]
     usage = resp.get("usage", {})
-    return content, usage
+    return msg.get("content") or "", usage, msg.get("tool_calls") or []
+
+
+# --------------------------------------------------------------------------
+# Agent tools (v0.2, OpenCode-inspired)
+# --------------------------------------------------------------------------
+
+TOOLS_SPEC = [
+    {"type": "function", "function": {
+        "name": "list_files",
+        "description": "List every file in the workspace, one path per "
+                       "line. Start here to see what already exists.",
+        "parameters": {"type": "object", "properties": {},
+                       "required": []}}},
+    {"type": "function", "function": {
+        "name": "read_file",
+        "description": "Read a workspace file, lines numbered.",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string", "description": "workspace-relative"},
+            "offset": {"type": "integer", "description": "0-based start"},
+            "limit": {"type": "integer", "description": "max lines"}},
+            "required": ["path"]}}},
+    {"type": "function", "function": {
+        "name": "write_file",
+        "description": "Create or overwrite a workspace file.",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"},
+            "content": {"type": "string"}},
+            "required": ["path", "content"]}}},
+    {"type": "function", "function": {
+        "name": "edit_file",
+        "description": "Replace old_string with new_string in a file. "
+                       "old_string must occur exactly once.",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"},
+            "old_string": {"type": "string"},
+            "new_string": {"type": "string"}},
+            "required": ["path", "old_string", "new_string"]}}},
+    {"type": "function", "function": {
+        "name": "run_command",
+        "description": "Run a shell command inside the workspace "
+                       "(like bash). Bounded by a watchdog; output is "
+                       "truncated. Use it to try things, not to linger.",
+        "parameters": {"type": "object", "properties": {
+            "command": {"type": "string"},
+            "timeout_s": {"type": "integer",
+                          "description": "max seconds, default 20"}},
+            "required": ["command"]}}},
+]
+
+_TOOL_OUTPUT_CHARS = 4000
+
+
+def _clip(text, limit=_TOOL_OUTPUT_CHARS):
+    text = text or ""
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return (text[:half] + "\n...[truncated "
+            f"{len(text) - limit} chars]...\n" + text[-half:])
+
+
+def _safe_path(ws, rel):
+    """Confine tool file access to the workspace subtree, symlink-proofed."""
+    root = os.path.realpath(ws)
+    p = os.path.realpath(os.path.join(ws, rel) if not os.path.isabs(rel)
+                         else rel)
+    if p != root and not p.startswith(root + os.sep):
+        raise ValueError(f"path escapes the workspace: {rel}")
+    return p
+
+
+def tool_execute(ws, cfg, name, args):
+    """Bounded, loud execution of one tool call. Never raises; failures are
+    returned as ERROR: text so the model can read and react."""
+    try:
+        if name == "list_files":
+            entries = []
+            for dirpath, dirnames, filenames in os.walk(ws):
+                dirnames[:] = [d for d in dirnames
+                               if not d.startswith(".")]
+                rel = os.path.relpath(dirpath, ws)
+                for fn in sorted(filenames):
+                    entries.append(fn if rel == "."
+                                   else os.path.join(rel, fn))
+            return _clip("\n".join(entries[:400]) or "(workspace empty)")
+        if name == "read_file":
+            p = _safe_path(ws, args["path"])
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+            off = int(args.get("offset") or 0)
+            lim = int(args.get("limit") or 500)
+            window = lines[off:off + lim]
+            return _clip("\n".join(
+                f"{i + off + 1:5d}: {l}" for i, l in enumerate(window))
+                or "(empty file)")
+        if name == "write_file":
+            p = _safe_path(ws, args["path"])
+            os.makedirs(os.path.dirname(p) or ws, exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(args["content"])
+            return f"wrote {len(args['content'])} chars to {args['path']}"
+        if name == "edit_file":
+            p = _safe_path(ws, args["path"])
+            with open(p, "r", encoding="utf-8") as f:
+                text = f.read()
+            old, new = args["old_string"], args["new_string"]
+            n = text.count(old)
+            if n == 0:
+                return f"ERROR: old_string not found in {args['path']}"
+            if n > 1:
+                return (f"ERROR: old_string occurs {n} times in "
+                        f"{args['path']}; make it unique.")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(text.replace(old, new, 1))
+            return f"edited {args['path']}"
+        if name == "run_command":
+            budget = int(cfg["agent_tool_timeout_s"])
+            timeout = min(int(args.get("timeout_s") or 20), budget)
+            code, out, timed_out = _run(["bash", "-c", args["command"]],
+                                        timeout, cwd=ws)
+            head = f"exit={code}" + (" — TIMED OUT after "
+                                    f"{timeout}s" if timed_out else "")
+            return _clip(head + "\n" + (out or "(no output)"))
+        return f"ERROR: unknown tool '{name}'"
+    except Exception as exc:
+        return f"ERROR: {type(exc).__name__}: {exc}"
 
 
 # --------------------------------------------------------------------------
@@ -264,6 +402,20 @@ SYSTEM_PROMPT = (
 )
 
 
+AGENT_PROMPT_ADDENDUM = (
+    "\n\nAGENT MODE: you have tools — list_files, read_file, write_file, "
+    "edit_file, run_command. All file paths are relative to a private "
+    "workspace that starts empty each run. Explore and experiment freely "
+    "with run_command (it is watched by a timeout; output is truncated), "
+    "but the finished program MUST exist as 'program.py' in the workspace "
+    "by your final reply — write it there with write_file. The harness "
+    "will lint and self-test program.py exactly as in normal mode; a "
+    "final reply without program.py on disk is treated as an extraction "
+    "failure. Do not touch files outside the workspace; such calls fail "
+    "loudly."
+)
+
+
 def extract_code_block(text):
     """Return the first fenced python code block, or None."""
     fence = re.search(r"```(?:python|py)?\s*\n(.*?)```", text, re.DOTALL)
@@ -288,7 +440,9 @@ def build_messages(cfg, brief, doc_material, round_no, previous_errors):
                 + "\n".join(previous_errors))
     return [
         {"role": "system",
-         "content": SYSTEM_PROMPT.format(self_test_arg=cfg["self_test_arg"])},
+         "content": (SYSTEM_PROMPT.format(
+             self_test_arg=cfg["self_test_arg"])
+             + (AGENT_PROMPT_ADDENDUM if cfg.get("agent_mode") else ""))},
         {"role": "user", "content": user},
     ]
 
@@ -297,12 +451,12 @@ def build_messages(cfg, brief, doc_material, round_no, previous_errors):
 # Verification channels
 # --------------------------------------------------------------------------
 
-def _run(cmd, timeout_s, kill_on_timeout=True):
+def _run(cmd, timeout_s, kill_on_timeout=True, cwd=None):
     """Bounded subprocess run. Returns (exit_code, stdout+stderr, timed_out)."""
     try:
         proc = subprocess.run(
             cmd, capture_output=True, text=True,
-            timeout=timeout_s, stdin=subprocess.DEVNULL,
+            timeout=timeout_s, stdin=subprocess.DEVNULL, cwd=cwd,
         )
         combined = (proc.stdout or "") + (proc.stderr or "")
         return proc.returncode, combined, False
@@ -335,7 +489,8 @@ def channel_selftest(path, cfg):
     cmd = [cfg["python_bin"], path]
     if cfg["self_test_arg"]:
         cmd.append(cfg["self_test_arg"])
-    code, output, timed_out = _run(cmd, cfg["self_test_timeout_s"])
+    cwd = os.path.dirname(os.path.abspath(path))
+    code, output, timed_out = _run(cmd, cfg["self_test_timeout_s"], cwd=cwd)
 
     if timed_out:
         return "timeout", [
@@ -431,6 +586,7 @@ class HarnessRun(threading.Thread):
         self.done_fn = done_fn
         self.stop_flag = threading.Event()
         self.run_dir = None
+        self.ws_dir = None
 
     def stop(self):
         self.stop_flag.set()
@@ -450,16 +606,17 @@ class HarnessRun(threading.Thread):
                   encoding="utf-8") as f:
             f.write(content)
 
-    def chat_interruptible(self, cfg, messages, timeout_s):
-        """Chat call that yields to STOP. Returns (content, usage), or None
-        if STOP was requested while waiting (the in-flight request is
-        abandoned on the wire; the server may still finish generating, its
-        reply is ignored, the slot frees itself)."""
+    def chat_interruptible(self, cfg, messages, timeout_s, tools=None):
+        """Chat call that yields to STOP. Returns chat's (content, usage,
+        tool_calls), or None if STOP was requested while waiting (the
+        in-flight request is abandoned on the wire; the server may still
+        finish generating, its reply is ignored, the slot frees itself)."""
         result = {}
 
         def worker():
             try:
-                result["out"] = chat(cfg, messages, timeout_s)
+                result["out"] = chat(cfg, messages, timeout_s,
+                                     tools=tools)
             except Exception as exc:
                 result["err"] = exc
 
@@ -472,6 +629,72 @@ class HarnessRun(threading.Thread):
         if "err" in result:
             raise result["err"]
         return result["out"]
+
+    def _agent_phase(self, cfg, messages):
+        """OpenCode-style tool-use loop for one round. The model may call
+        tools (list/read/write/edit/run_command) inside its private
+        workspace until it produces a final reply. Everything is bounded:
+        per-call watchdog, total tool-call count, total wall clock. Returns
+        (final_content, transcript) or None if the phase was aborted."""
+        deadline = time.time() + int(cfg["agent_phase_timeout_s"])
+        budget = int(cfg["agent_max_tool_calls"])
+        calls = 0
+        transcript = list(messages)
+        no_tools_yet = True
+        while True:
+            if self.stop_flag.is_set():
+                return None
+            if time.time() > deadline:
+                self.log(f"AGENT PHASE TIMED OUT after "
+                         f"{cfg['agent_phase_timeout_s']}s — the tool loop "
+                         f"did not converge to a final reply.")
+                return None
+            tools = TOOLS_SPEC if (no_tools_yet and calls < budget) else None
+            try:
+                outcome = self.chat_interruptible(cfg, transcript,
+                                                  int(cfg["chat_timeout_s"]),
+                                                  tools=tools)
+            except Exception as exc:
+                self.log(f"MODEL CALL FAILED (agent phase): {exc}")
+                return None
+            if outcome is None:
+                self.log("STOP — abandoning in-flight generation.")
+                return None
+            content, usage, tool_calls = outcome
+            in_tok = usage.get("prompt_tokens", 0)
+            out_tok = usage.get("completion_tokens", 0)
+            if tool_calls:
+                self.log(f"agent: {len(tool_calls)} tool call(s) "
+                         f"({in_tok} in / {out_tok} out tokens)")
+                transcript.append({"role": "assistant",
+                                   "content": content or None,
+                                   "tool_calls": tool_calls})
+                for tc in tool_calls:
+                    fname = tc["function"]["name"]
+                    try:
+                        fargs = json.loads(
+                            tc["function"].get("arguments") or "{}")
+                    except ValueError as exc:
+                        fargs = None
+                        result = f"ERROR: malformed tool arguments: {exc}"
+                    if fargs is not None:
+                        self.log(f"  tool: {fname}("
+                                 + ", ".join(sorted(fargs)) + ")")
+                        result = tool_execute(self.ws_dir, cfg,
+                                              fname, fargs)
+                    transcript.append({"role": "tool",
+                                       "tool_call_id": tc["id"],
+                                       "content": result})
+                    calls += 1
+                if calls >= budget:
+                    self.log(f"tool budget ({budget}) reached — "
+                             "final reply without tools now.")
+                    no_tools_yet = False
+                continue
+            # No tool calls: final reply.
+            self.log(f"model returned {in_tok} in / {out_tok} out tokens "
+                     f"(final agent reply, {calls} tool call(s) used)")
+            return content, transcript
 
     def run(self):
         cfg = self.cfg
@@ -504,6 +727,11 @@ class HarnessRun(threading.Thread):
         prior_code = None
         errors = []
         rounds = int(cfg["round_cap"])
+        agent_mode = bool(cfg.get("agent_mode"))
+        if agent_mode:
+            self.ws_dir = os.path.join(run_dir, "ws")
+            os.makedirs(self.ws_dir, exist_ok=True)
+            self.log(f"agent mode: workspace {self.ws_dir}")
         for round_no in range(1, rounds + 1):
             if self.stop_flag.is_set():
                 self.log(f"STOP requested — run terminated at round {round_no}.")
@@ -514,38 +742,59 @@ class HarnessRun(threading.Thread):
             messages = build_messages(cfg, self.brief, self.docs,
                                       round_no, errors)
             # v0.1: prior code re-injection handled via PREVIOUS ERRORS;
-            # full-code presence feedback is a planned v0.2 channel.
-            try:
-                outcome = self.chat_interruptible(cfg, messages,
-                                                   int(cfg["chat_timeout_s"]))
-            except Exception as exc:
-                self.log(f"MODEL CALL FAILED (after "
-                         f"{cfg['chat_timeout_s']}s bound): {exc}")
-                return
-            if outcome is None:
-                self.log("STOP — abandoning in-flight generation "
-                         "(the reply is ignored; the server slot frees "
-                         "itself when the request completes).")
-                return
-            content, usage = outcome
-            in_tok = usage.get("prompt_tokens", 0)
-            warn = int(cfg["ctx_warning_tokens"])
-            if in_tok > warn and round_no == 1:
-                self.log(f"WARNING: prompt already {in_tok} tokens "
-                         f"(> {warn}); expect few feedback rounds before "
-                         "context exhaustion.")
-            self.log(f"model returned {in_tok} in / "
-                     f"{usage.get('completion_tokens', 0)} out tokens")
-
-            code = extract_code_block(content)
-            if not code:
-                self.log("EXTRACTION FAIL: no ```python code block in reply. "
-                         "Re-rounding with an explicit reminder.")
-                errors = ["Your previous reply contained no ```python code "
-                          "block. Output the program inside one, "
-                          "nothing else."]
-                self.write(f"round-{round_no}-raw.txt", content)
-                continue
+            # full-code presence feedback is a planned channel.
+            if agent_mode:
+                agent_out = self._agent_phase(cfg, messages)
+                if agent_out is None:
+                    return
+                content, _transcript = agent_out
+                prog = os.path.join(self.ws_dir, "program.py")
+                if os.path.exists(prog):
+                    with open(prog, "r", encoding="utf-8") as f:
+                        code = f.read()
+                else:
+                    code = extract_code_block(content)
+                    if not code:
+                        self.log("EXTRACTION FAIL (agent): program.py was "
+                                 "never written and the final reply had no "
+                                 "```python block. Re-rounding.")
+                        errors = ["You did not write program.py to the "
+                                  "workspace and your final reply had no "
+                                  "code block. Use write_file to create "
+                                  "program.py before answering."]
+                        self.write(f"round-{round_no}-raw.txt", content)
+                        continue
+            else:
+                try:
+                    outcome = self.chat_interruptible(
+                        cfg, messages, int(cfg["chat_timeout_s"]))
+                except Exception as exc:
+                    self.log(f"MODEL CALL FAILED (after "
+                             f"{cfg['chat_timeout_s']}s bound): {exc}")
+                    return
+                if outcome is None:
+                    self.log("STOP — abandoning in-flight generation "
+                             "(the reply is ignored; the server slot frees "
+                             "itself when the request completes).")
+                    return
+                content, usage, _tool_calls = outcome
+                in_tok = usage.get("prompt_tokens", 0)
+                warn = int(cfg["ctx_warning_tokens"])
+                if in_tok > warn and round_no == 1:
+                    self.log(f"WARNING: prompt already {in_tok} tokens "
+                             f"(> {warn}); expect few feedback rounds "
+                             "before context exhaustion.")
+                self.log(f"model returned {in_tok} in / "
+                         f"{usage.get('completion_tokens', 0)} out tokens")
+                code = extract_code_block(content)
+                if not code:
+                    self.log("EXTRACTION FAIL: no ```python code block in "
+                             "reply. Re-rounding with an explicit reminder.")
+                    errors = ["Your previous reply contained no ```python "
+                              "code block. Output the program inside one, "
+                              "nothing else."]
+                    self.write(f"round-{round_no}-raw.txt", content)
+                    continue
 
             artifact = os.path.join(run_dir, f"round-{round_no}.py")
             self.write(f"round-{round_no}.py", code)
@@ -597,9 +846,9 @@ class HarnessUI:
     def _build_toolbar(self):
         bar = ttk.Frame(self.root, padding=(8, 6))
         bar.grid(row=0, sticky="ew")
-        for i in range(11):
+        for i in range(13):
             bar.columnconfigure(i, weight=0)
-        bar.columnconfigure(12, weight=1)
+        bar.columnconfigure(13, weight=1)
 
         ttk.Label(bar, text="Endpoint:").grid(row=0, column=0, padx=(0, 3))
         self.var_endpoint = tk.StringVar(value=self.cfg["endpoint"])
@@ -623,18 +872,23 @@ class HarnessUI:
         ttk.Spinbox(bar, from_=5, to=1800, textvariable=self.var_timeout,
                      width=5).grid(row=0, column=7, padx=(0, 8))
 
+        self.var_agent = tk.BooleanVar(value=bool(self.cfg["agent_mode"]))
+        ttk.Checkbutton(bar, text="Agent (tools)",
+                        variable=self.var_agent).grid(
+            row=0, column=10, padx=(0, 8))
+
         ttk.Label(bar, text="Temp:").grid(row=0, column=8, padx=(0, 3))
         self.var_temp = tk.StringVar(value=str(self.cfg["temperature"]))
         ttk.Entry(bar, textvariable=self.var_temp, width=5).grid(
             row=0, column=9, padx=(0, 8))
 
         ttk.Button(bar, text="Check server", command=self.on_check
-                   ).grid(row=0, column=10, padx=(0, 5))
+                   ).grid(row=0, column=11, padx=(0, 5))
         self.btn_run = ttk.Button(bar, text="▶ Run", command=self.on_run)
-        self.btn_run.grid(row=0, column=11)
+        self.btn_run.grid(row=0, column=12)
         self.btn_stop = ttk.Button(bar, text="■ Stop", command=self.on_stop,
                                    state=tk.DISABLED)
-        self.btn_stop.grid(row=0, column=12, sticky="e")
+        self.btn_stop.grid(row=0, column=13, sticky="e")
 
     # -- main panes --------------------------------------------------------
     def _build_panes(self):
@@ -727,6 +981,7 @@ class HarnessUI:
         self.cfg["endpoint"] = self.var_endpoint.get().strip()
         self.cfg["model"] = self.var_model.get().strip()
         self.cfg["round_cap"] = to_int(self.var_rounds, 8)
+        self.cfg["agent_mode"] = bool(self.var_agent.get())
         self.cfg["self_test_timeout_s"] = to_int(self.var_timeout, 120)
         try:
             self.cfg["temperature"] = float(self.var_temp.get())
