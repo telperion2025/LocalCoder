@@ -443,6 +443,7 @@ def main():
     test_v0416_fixes(cfg)
     test_v0417_fixes(cfg)
     test_v0418_fixes(cfg)
+    test_v0419_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -2478,7 +2479,111 @@ def test_v0418_fixes(cfg):
           joined[-200:])
 
     # 6. version pin (newest fixture owns the exact pin)
-    check("v0418:version-bumped", h.APP_VERSION == "0.4.18",
+    # exact pin moved to the v0.4.19 fixture
+    check("v0418:version-at-least-0418",
+          tuple(int(x) for x in h.APP_VERSION.split(".")) >= (0, 4, 18),
+          h.APP_VERSION)
+
+
+
+def test_v0419_fixes(cfg):
+    """v0.4.19: the artifact filename comes from the brief. The
+    20261203-224844 live run burned 8 rounds demanding program.py
+    while the brief said palindrome.py — the model complied with the
+    brief and the harness called it a failure. The harness was
+    wrong; now it takes the target from the brief (default
+    program.py) and names it everywhere."""
+    print("v0.4.19 brief-named artifact target")
+    from localcoder.runner import _target_file as target_of
+
+    # 1. target resolution
+    check("v0419:target-from-brief",
+          target_of("Write a function to palindrome.py there.")
+          == "palindrome.py"
+          and target_of("Write foo-bar2.py and test it")
+          == "foo-bar2.py"
+          and target_of("no filename here") == "program.py"
+          and target_of("") == "program.py",
+          repr(target_of("to palindrome.py")))
+
+    # 2. the scripted twin of the live run: brief names palindrome.py,
+    #    model writes palindrome.py -> RUN CLEAN at round 1
+    cfg2 = dict(cfg, agent_mode=True,
+                runs_dir=tempfile.mkdtemp(prefix="lcruns19-"),
+                agent_max_tool_calls=4, round_cap=2)
+    seq = [
+        {"content": "", "usage": {"prompt_tokens": 10,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t1", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "palindrome.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        {"content": "done", "usage": {"prompt_tokens": 20,
+                                      "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+
+    def fake_chat(c, m, t_, tools=None):
+        msg = seq.pop(0)
+        return (msg["content"], msg["usage"], msg["tool_calls"])
+
+    orig_chat, orig_ident = h.transport.chat, h.transport.check_identity
+    h.transport.chat = fake_chat
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+    logs = []
+    try:
+        run = h.HarnessRun(
+            cfg2,
+            "Write a function is_palindrome(s) that ignores case and "
+            "spaces to palindrome.py. Self-test it.",
+            "", logs.append, lambda: None)
+        run.run()
+    finally:
+        h.transport.chat = orig_chat
+        h.transport.check_identity = orig_ident
+    joined = chr(10).join(logs)
+    check("v0419:target-logged",
+          "artifact target: palindrome.py (named in brief)" in joined,
+          [l for l in logs if "artifact target" in l][-1:])
+    check("v0419:brief-named-run-clean",
+          "RUN CLEAN at round 1" in joined, joined[-200:])
+
+    # 3. extraction fail names the BRIEF's target, not a hardcoded one
+    seq2 = [
+        {"content": "", "usage": {"prompt_tokens": 10,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t1", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "solution.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        {"content": "done", "usage": {"prompt_tokens": 20,
+                                      "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+    h.transport.chat = lambda c, m, t_, tools=None: (
+        (lambda msg: (msg["content"], msg["usage"],
+                      msg["tool_calls"]))(seq2.pop(0)))
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+    logs2 = []
+    try:
+        run2 = h.HarnessRun(
+            dict(cfg2, round_cap=1),
+            "Write a function to palindrome.py and self-test it.",
+            "", logs2.append, lambda: None)
+        run2.run()
+    finally:
+        h.transport.chat = orig_chat
+        h.transport.check_identity = orig_ident
+    joined2 = chr(10).join(logs2)
+    check("v0419:extraction-fail-names-brief-target",
+          "palindrome.py was never written" in joined2
+          and "workspace contains: solution.py" in joined2,
+          [l for l in logs2 if "EXTRACTION" in l][-1:])
+
+    # 4. version pin (newest fixture owns the exact pin)
+    check("v0419:version-bumped", h.APP_VERSION == "0.4.19",
           h.APP_VERSION)
 
 

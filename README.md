@@ -80,7 +80,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 260-check regression battery: channel fixtures (clean, honest-fail,
+A 265-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -155,7 +155,7 @@ localcoder/
   library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
-tests/run_tests.py         260-check regression battery (headless)
+tests/run_tests.py         265-check regression battery (headless)
 .github/workflows/tests.yml CI: the battery on ubuntu + macOS runners
 ```
 
@@ -166,7 +166,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.18 (agent transcript persistence + named-workspace re-rounds).
+its own project home. Version: v0.4.19 (brief-named artifact target).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -436,6 +436,25 @@ v0.4.14 (Settings dialog + menubar):
   logs the clamp and still dies with the named phase-timeout message;
   each guard was mutation-tested (registry minus one key, handler
   rename, clamp-line removal — each a named FAIL).
+
+v0.4.19 (brief-named artifact target):
+- The 20261203-224844 post-mortem (run artifacts) overturned the
+  wrong-filename theory: the brief never asked for program.py — it
+  said "to palindrome.py", and the model did exactly what the brief
+  said (correct is_palindrome, self-tests, verification commands).
+  Extraction demanded ws/program.py unconditionally, so every round
+  was doomed and the re-round message actively contradicted the
+  brief. The model was right; the harness was wrong.
+- The artifact filename now comes from the brief (first *.py named
+  in it), defaulting to program.py. It is named in the run log
+  ("artifact target: palindrome.py (named in brief)"), used by
+  extraction, named in EXTRACTION FAIL, in the re-round message,
+  and in the stale-artifact warnings.
+- Battery: 265 checks. The v0419 fixture is the scripted twin of
+  the live run: brief names palindrome.py, model writes
+  palindrome.py → RUN CLEAN at round 1 (the live run burned 8
+  rounds on the same input). Mutation: reverting to the hardcoded
+  program.py fails four checks by name.
 
 v0.4.18 (agent transcript persistence + named-workspace re-rounds):
 - From the first live agent EXTRACTION FAIL cycle (run

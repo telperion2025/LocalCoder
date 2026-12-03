@@ -3,7 +3,21 @@ phase, and the verification pipeline. Transport calls go through the
 module attribute (transport.chat) so tests can patch them."""
 import json
 import os
+import re
 import threading
+
+# v0.4.19: the artifact filename comes from the brief when it names
+# one ("... to palindrome.py" / "in foo.py"), defaulting to
+# program.py. The 20261203-224844 run failed 8 rounds because the
+# brief said palindrome.py and extraction demanded program.py —
+# the model was RIGHT and the harness was wrong.
+_TARGET_FILE_RE = re.compile(r"\b([A-Za-z0-9_\-]+\.py)\b")
+
+
+def _target_file(brief):
+    m = _TARGET_FILE_RE.search(brief or "")
+    return m.group(1) if m else "program.py"
+
 import time
 
 from . import transport
@@ -17,6 +31,7 @@ class HarnessRun(threading.Thread):
         super().__init__(daemon=True)
         self.cfg = cfg
         self.brief = brief.strip()
+        self.target = _target_file(self.brief)
         self.docs = docs
         self.log_fn = log_fn
         self.done_fn = done_fn
@@ -460,6 +475,9 @@ class HarnessRun(threading.Thread):
         brief_path = os.path.join(run_dir, "brief.txt")
         with open(brief_path, "w", encoding="utf-8") as f:
             f.write(self.brief + "\n")
+        self.log(f"artifact target: {self.target} "
+                 + ("(named in brief)" if self.target != "program.py"
+                    else "(default: not named in brief)"))
         if self.docs:
             self.write("reference-docs.txt", self.docs)
 
@@ -495,7 +513,7 @@ class HarnessRun(threading.Thread):
                 content, _transcript = agent_out
                 self._persist_transcript(round_no, _transcript)
                 last_prompt = getattr(self, "_phase_peak", 0)
-                prog = os.path.join(self.ws_dir, "program.py")
+                prog = os.path.join(self.ws_dir, self.target)
                 if os.path.exists(prog):
                     with open(prog, "r", encoding="utf-8") as f:
                         code = f.read()
@@ -507,7 +525,8 @@ class HarnessRun(threading.Thread):
                     # remaining round re-tested the old file.
                     if last_code is not None and code == last_code:
                         self.log(
-                            "WARNING: program.py is byte-identical to "
+                            f"WARNING: {self.target} is "
+                            "byte-identical to "
                             "the previous round's verified artifact — "
                             "no edit reached the file this round.")
                 else:
@@ -522,16 +541,17 @@ class HarnessRun(threading.Thread):
                             ws_files = []
                         ws_note = (", ".join(ws_files) if ws_files
                                    else "(empty)")
-                        self.log("EXTRACTION FAIL (agent): program.py was "
-                                 "never written (workspace contains: "
-                                 f"{ws_note}) and the final reply had no "
-                                 "```python block. Re-rounding.")
-                        errors = ["You did not write program.py to the "
-                                  "workspace and your final reply had no "
-                                  "code block. Your workspace currently "
-                                  f"contains: {ws_note}. Use write_file "
-                                  "with the exact path 'program.py' "
-                                  "before answering."]
+                        self.log(f"EXTRACTION FAIL (agent): "
+                                 f"{self.target} was never written "
+                                 f"(workspace contains: {ws_note}) and "
+                                 "the final reply had no ```python "
+                                 "block. Re-rounding.")
+                        errors = [f"You did not write {self.target} to "
+                                  "the workspace and your final reply "
+                                  "had no code block. Your workspace "
+                                  f"currently contains: {ws_note}. Use "
+                                  "write_file with the exact path "
+                                  f"'{self.target}' before answering."]
                         self.write(f"round-{round_no}-raw.txt",
                                    content or "(no content in reply)")
                         continue
@@ -606,7 +626,8 @@ class HarnessRun(threading.Thread):
                 # name the stale artifact to the model directly: it
                 # did not actually edit the file it claimed to fix
                 errors = list(errors) + [
-                    "NOTE: your program.py is byte-identical to the "
+                    f"NOTE: your {self.target} is "
+                    "byte-identical to the "
                     "previous round's failed artifact — no edit reached "
                     "the file. Use write_file or edit_file to change it."]
 
