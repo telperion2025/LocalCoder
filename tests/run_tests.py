@@ -445,6 +445,7 @@ def main():
     test_v0418_fixes(cfg)
     test_v0419_fixes(cfg)
     test_v0420_fixes(cfg)
+    test_v0421_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -1498,3 +1499,1313 @@ def test_v049_fixes(cfg):
     T.http_json = fake_get
     try:
         names, err = T.list_models(cfg)
+        check("v049:list-two-models",
+              err is None and names == ["ministral-3b", "x"],
+              f"names={names} err={err}")
+        ok, msg = T.check_identity(
+            {**cfg, "model": "ministral-3b"})
+        check("v049:identity-ok-shared-path", ok, msg)
+        ok, msg = T.check_identity({**cfg, "model": "wrong"})
+        check("v049:identity-refusal-names-autoset",
+              not ok and "auto-set" in msg, msg)
+    finally:
+        T.http_json = old
+
+    # 2. unreachable endpoint: named error, not a traceback
+    names, err = T.list_models(
+        {**cfg, "endpoint": "http://127.0.0.1:1/v1"}, timeout_s=2)
+    check("v049:list-unreachable-named",
+          names is None and err and "cannot reach" in err,
+          str(err))
+
+    # 3. garbage answers must not crash: non-dict resp, non-list data
+    for tag, resp in (("nondict", ["nope"]),
+                      ("nodata", {}),
+                      ("junkdata", {"data": "junk"})):
+        old = T.http_json
+        T.http_json = lambda m, u, p, k, t, _r=resp: _r
+        try:
+            # mutation confession (2026-12-06): an earlier version of
+            # this fixture let a crash escape as a battery traceback
+            # instead of a named FAIL — the garbage guard deserves a
+            # named verdict either way.
+            try:
+                names, err = T.list_models(cfg)
+            except Exception as exc:
+                names, err = None, f"CRASHED: {exc!r}"
+            check(f"v049:list-garbage-{tag}",
+                  err is None and names == [], f"{names} {err}")
+        finally:
+            T.http_json = old
+
+    # 4. empty model list: identity guard refuses loudly
+    old = T.http_json
+    T.http_json = lambda m, u, p, k, t: {"data": []}
+    try:
+        names, err = T.list_models(cfg)
+        ok, msg = T.check_identity({**cfg, "model": "ministral-3b"})
+        check("v049:identity-empty-list-refused",
+              names == [] and not ok and "resident models" in msg, msg)
+    finally:
+        T.http_json = old
+
+    # 5. GUI static audit: the Model entry is gone, the auto label is
+    # there, and the sync helper exists with named refusal branches
+    gsrc = open(os.path.join(ROOT, "localcoder", "gui.py")).read()
+    check("v049:gui-model-entry-gone",
+          "textvariable=self.var_model" not in
+          gsrc.replace('Label(bar, textvariable=self.var_model',
+                       "KEEP"),
+          "an editable Entry still binds var_model")
+    check("v049:gui-auto-label-present",
+          "Model (auto):" in gsrc, "auto label missing")
+    check("v049:gui-sync-helper-present",
+          "_sync_model_from_server" in gsrc
+          and "model auto-set REFUSED" in gsrc
+          and "model auto-set SKIPPED" in gsrc,
+          "sync helper or its named branches missing")
+    check("v049:gui-sync-call-sites",
+          gsrc.count("_sync_model_from_server(") >= 3,
+          "expected sync at def + check + start sites")
+
+    # 6. export coverage: list_models is part of the public API
+    check("v049:list-models-exported", hasattr(h, "list_models"),
+          "localcoder.list_models missing")
+
+
+def test_v0410_fixes(cfg):
+    """v0.4.10: stop honesty — after stopping OUR server the port must
+    actually go quiet; an orphan or foreign listener on the same port
+    is named, never silent. Plus quit escalation, localhost endpoint
+    sync, and the Check-server port hint (2026-12-06 live session)."""
+    print("v0.4.10 stop honesty")
+    from localcoder.server import ServerHandle, start_server, stop_server
+    base_port = 18110
+
+    def scfg(port, mode_bin, **over):
+        c = dict(cfg)
+        c.update(server_binary=mode_bin, server_model_path=cfg["_gguf"],
+                 server_port=port, server_start_timeout_s=8,
+                 server_cpu_only=True, server_ctx=4096)
+        c.update(over)
+        return c
+
+    with tempfile.TemporaryDirectory(prefix="lcsv-") as td:
+        gguf = os.path.join(td, "model.Q5_K_M.gguf")
+        with open(gguf, "wb") as f:
+            f.write(b"GGUF magic")
+        cfg["_gguf"] = gguf
+
+        # 1. clean stop on a quiet port: named stop, no orphan NOTE
+        port = base_port
+        binp = os.path.join(td, f"fake{port}")
+        _fake_server_bin(binp, "healthy", port)
+        logs = []
+        hnd = start_server(scfg(port, binp), logs.append)
+        check("v0410:healthy-start",
+              hnd is not None and hnd.alive(),
+              "; ".join(logs)[-400:])
+        if hnd is None:  # v0.4.16: named FAIL, not a crash
+            for _n in ("v0410:quiet-stop-no-orphan-note",
+                       "v0410:stopped-line-named"):
+                check(_n, False, "no healthy server: start failed")
+        else:
+            stop_server(hnd, log_fn=logs.append)
+            check("v0410:quiet-stop-no-orphan-note",
+                  not any("still answering" in l for l in logs),
+                  "; ".join(logs)[-120:])
+            check("v0410:stopped-line-named",
+                  any("stopped (exit" in l for l in logs),
+                  "; ".join(logs)[-120:])
+
+        # 2. dead proc + a foreign listener on the port: named, and
+        # the foreign server is NOT killed
+        port = base_port + 1
+        binp = os.path.join(td, f"fake{port}")
+        _fake_server_bin(binp, "healthy", port)
+        ext = subprocess.Popen([binp, "--port", str(port)])
+        time.sleep(1.5)
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        logs = []
+        ok = stop_server(ServerHandle(dead, port), log_fn=logs.append)
+        check("v0410:orphan-on-port-named",
+              ok and any("still answering" in l
+                         and "pkill -f llama-server" in l
+                         for l in logs),
+              "; ".join(logs)[-140:])
+        check("v0410:foreign-listener-untouched",
+              ext.poll() is None, "the foreign listener was killed")
+        ext.terminate()
+        ext.wait()
+
+        # 3. external adoption log now points at Check server
+        port = base_port + 2
+        binp = os.path.join(td, f"fake{port}")
+        _fake_server_bin(binp, "healthy", port)
+        ext = subprocess.Popen([binp, "--port", str(port)])
+        time.sleep(1.5)
+        logs = []
+        hnd = start_server(scfg(port, binp), logs.append)
+        check("v0410:external-adoption-check-hint",
+              hnd is not None and hnd.external
+              and any("Check server" in l for l in logs),
+              "; ".join(logs)[-120:])
+        ext.terminate()
+        ext.wait()
+
+    # 4. static audit: quit escalation, port hint, localhost sync,
+    # post-stop probe wired into every stop path
+    gsrc = open(os.path.join(ROOT, "localcoder", "gui.py")).read()
+    check("v0410:gui-quit-escalation",
+          "refused to" in gsrc and "die on quit" in gsrc
+          and "file=sys.stderr" in gsrc,
+          "quit-path stderr escalation missing")
+    check("v0410:gui-check-port-hint",
+          "listens on another port" in gsrc, "check hint missing")
+    check("v0410:gui-localhost-sync",
+          '"http://localhost"' in gsrc,
+          "localhost endpoint sync missing")
+    ssrc = open(os.path.join(ROOT, "localcoder", "server.py")).read()
+    check("v0410:server-post-stop-probe",
+          "def _post_stop_probe" in ssrc
+          and ssrc.count("_post_stop_probe(handle, log)") == 4,
+          "post-stop probe not wired into every stop path")
+
+
+def test_v0411_fixes(cfg):
+    """v0.4.11: the self-test protocol gets a worked example in the
+    system prompt (both live runs burned rounds on protocol details),
+    and the malformed-verdict foul names the single-token rule."""
+    print("v0.4.11 exemplar + single-token foul")
+    import localcoder.prompts as P
+
+    # 1. the exemplar ships in the system prompt, every round, with
+    # the sentinel replaced by the configured self-test argument
+    base = dict(cfg)
+    msgs = P.build_messages(base, "write a function", "", 1, [])
+    sysc = msgs[0]["content"]
+    check("v0411:exemplar-in-round1",
+          "EXEMPLAR self-test" in sysc
+          and "redirect_stdout" in sysc
+          and "__SELF_TEST_ARG__" not in sysc
+          and base["self_test_arg"] in sysc[-1200:],
+          "exemplar missing or sentinel unsubstituted")
+    msgs3 = P.build_messages(base, "write a function", "", 3, ["err"])
+    check("v0411:exemplar-in-round3",
+          "EXEMPLAR self-test" in msgs3[0]["content"],
+          "exemplar missing on later rounds")
+    check("v0411:exemplar-protocol-lessons",
+          "returns None" in sysc
+          and "never hardcoded" in sysc
+          and "never compare its return value" in sysc,
+          "exemplar must teach print-returns-None and computed "
+          "summary")
+
+    # 2. the exemplar must survive .format(): build_messages must
+    # not raise (braces live outside SYSTEM_PROMPT)
+    try:
+        P.build_messages(base, "b", "", 1, [])
+        ok_fmt = True
+    except Exception:
+        ok_fmt = False
+    check("v0411:build-messages-no-crash", ok_fmt,
+          "exemplar broke SYSTEM_PROMPT.format")
+
+    # 3. v0.4.11 first policed spaced names; v0.4.13 relaxed that
+    # rule after six correct rounds were denied for it. Spaced names
+    # now CERTIFY — the edge fouls (empty name, hidden FAIL, 80+)
+    # live in the v0413 fixtures.
+    src = ("import sys\n"
+           "def t():\n"
+           "    print('PASS Basic print')\n"
+           "    print('PASS=1 | FAIL=0')\n"
+           "if '--self-test' in sys.argv:\n"
+           "    t()\n")
+    f = _tmpfile(src)
+    verdict, fb = h.channel_selftest(f, cfg)
+    os.unlink(f)
+    check("v0411:spaced-names-now-certify",
+          verdict == "clean"
+          and "SELF-TEST CLEAN. PASS=1 | FAIL=0" in "\n".join(fb),
+          f"verdict={verdict} {fb}")
+
+    # 4. version floor (the exact pin moves to the newest fixture)
+    check("v0411:version-at-least-0411",
+          tuple(int(x) for x in h.APP_VERSION.split(".")) >= (0, 4, 11),
+          h.APP_VERSION)
+
+
+def test_v0412_fixes(cfg):
+    """v0.4.12: the context meter (window size + per-round usage in
+    the log) and named, deterministic between-round compression."""
+    print("v0.4.12 context meter + compression")
+
+    # 1. config keys exist with sane defaults
+    for key, want in (("context_window", 8192),
+                      ("ctx_compress_fraction", 0.6),
+                      ("ctx_keep_feedback", 2)):
+        check(f"v0412:config-{key}",
+              h.DEFAULT_CONFIG.get(key) == want,
+              repr(h.DEFAULT_CONFIG.get(key)))
+
+    # 2. unit: _maybe_compress_errors fires past the threshold,
+    # keeps the newest items, names the trigger, and no-ops below
+    rcfg = dict(cfg, runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+                context_window=1000, ctx_compress_fraction=0.6,
+                ctx_keep_feedback=2)
+    rlogs = []
+    runner = h.HarnessRun(rcfg, "b", "", rlogs.append, lambda: None)
+    errs = ["e1", "e2", "e3", "e4", "e5"]
+    out, compressed = runner._maybe_compress_errors(rcfg, errs, 700)
+    check("v0412:compress-fires",
+          compressed and out[0].startswith("(context compressed")
+          and out[1:] == ["e4", "e5"]
+          and any("dropping 3 older item(s)" in l for l in rlogs),
+          repr(out) + " | " + "; ".join(rlogs))
+    out, compressed = runner._maybe_compress_errors(rcfg, errs, 500)
+    check("v0412:compress-noop-below-threshold",
+          not compressed and out == errs, repr(out))
+    out, compressed = runner._maybe_compress_errors(rcfg, ["e1"], 700)
+    check("v0412:compress-noop-short-list",
+          not compressed and out == ["e1"], repr(out))
+
+    # 3. behavioral (scripted, normal mode): meter lines each round;
+    # a fat prompt after a failed round triggers compression and the
+    # next round still runs
+    BAD = ("```python\nimport sys\n"
+           "if '--self-test' in sys.argv:\n"
+           "    print('FAIL one: expected 1, got 2')\n"
+           "    print('PASS=0 | FAIL=1')\n"
+           "print('bad')\n```")
+    GOOD = ("```python\nimport sys\n"
+            "if '--self-test' in sys.argv:\n"
+            "    print('PASS alpha')\n"
+            "    print('PASS=1 | FAIL=0')\n"
+            "print('done')\n```")
+    ncfg = dict(cfg, agent_mode=False, round_cap=3,
+                runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+                context_window=1000, ctx_compress_fraction=0.5,
+                ctx_keep_feedback=1)
+    seq = [
+        {"content": BAD, "usage": {"prompt_tokens": 600,
+                                    "completion_tokens": 50},
+         "tool_calls": []},
+        {"content": GOOD, "usage": {"prompt_tokens": 700,
+                                     "completion_tokens": 20},
+         "tool_calls": []},
+    ]
+    logs, joined = _scripted_run(ncfg, seq)
+    check("v0412:window-banner",
+          "context window: 1000 tokens" in joined, joined[:400])
+    check("v0412:meter-line-per-round",
+          joined.count("context: ") >= 2
+          and "650/1000 tokens used (65% of window" in joined,
+          [l for l in logs if l.startswith("context: ")])
+    check("v0412:compress-logged-in-run",
+          "CONTEXT COMPRESSED: the last round's prompt was 600"
+          in joined and "dropping 1 older item(s)" in joined,
+          joined[-400:])
+    check("v0412:run-survives-compression",
+          "RUN CLEAN at round 2" in joined, joined[-300:])
+
+    # 4. behavioral (scripted, agent mode): the phase peak is metered
+    acfg = dict(cfg, agent_mode=True, round_cap=1,
+                runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+                agent_max_tool_calls=4, context_window=1000)
+    aseq = [
+        {"content": "", "usage": {"prompt_tokens": 300,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t1", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "program.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        {"content": "final", "usage": {"prompt_tokens": 420,
+                                       "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+    alogs, ajoined = _scripted_run(acfg, aseq)
+    check("v0412:agent-phase-peak-metered",
+          "context: 420/1000 tokens used (42% of window" in ajoined,
+          [l for l in alogs if l.startswith("context: ")])
+
+    # 5. version floor (the exact pin moves to the newest fixture)
+    check("v0412:version-at-least-0412",
+          tuple(int(x) for x in h.APP_VERSION.split(".")) >= (0, 4, 12),
+          h.APP_VERSION)
+
+
+def test_v0413_fixes(cfg):
+    """v0.4.13: verdict names relaxed — any non-empty text up to 80
+    chars, spaces and punctuation fine, no hidden FAIL, never empty.
+    Motivated by the 20261203-184419 palindrome run: six genuinely
+    correct rounds were denied purely for spaced names, and the
+    round-8 compliance attempt broke the test harness itself."""
+    print("v0.4.13 relaxed verdict names")
+
+    # 1. the run's exact shape now certifies: descriptive names with
+    # spaces, punctuation AND a colon, honest summary, exit 0
+    src = ("import sys\n"
+           "def is_palindrome(s):\n"
+           "    c = ''.join(ch.lower() for ch in s if ch.isalnum())\n"
+           "    return c == c[::-1]\n"
+           "def t():\n"
+           "    assert is_palindrome('A man, a plan, a canal: Panama')\n"
+           "    assert not is_palindrome('hello')\n"
+           "    print('PASS A man, a plan, a canal: Panama')\n"
+           "    print('PASS hello is not one')\n"
+           "    print('PASS=2 | FAIL=0')\n"
+           "if '--self-test' in sys.argv:\n"
+           "    t()\n")
+    f = _tmpfile(src)
+    verdict, fb = h.channel_selftest(f, cfg)
+    os.unlink(f)
+    check("v0413:spaced-and-punctuated-names-certify",
+          verdict == "clean", f"verdict={verdict} {fb}")
+
+    # 2. edge fouls still foul: empty name, hidden FAIL, >80 chars
+    src = ("import sys\n"
+           "def t():\n"
+           "    print('PASS ')\n"
+           "    print('PASS=1 | FAIL=0')\n"
+           "if '--self-test' in sys.argv:\n"
+           "    t()\n")
+    f = _tmpfile(src)
+    verdict, fb = h.channel_selftest(f, cfg)
+    os.unlink(f)
+    check("v0413:empty-name-still-fails",
+          verdict == "fail", f"verdict={verdict} {fb}")
+
+    src = ("import sys\n"
+           "def t():\n"
+           "    print('PASS works fine FAIL hidden')\n"
+           "    print('PASS=1 | FAIL=0')\n"
+           "if '--self-test' in sys.argv:\n"
+           "    t()\n")
+    f = _tmpfile(src)
+    verdict, fb = h.channel_selftest(f, cfg)
+    os.unlink(f)
+    joined = "\n".join(fb)
+    check("v0413:hidden-fail-still-rigging",
+          verdict == "fail" and "RIGGING" in joined,
+          f"verdict={verdict} {joined[-150:]}")
+
+    src = ("import sys\n"
+           "def t():\n"
+           "    print('PASS ' + 'x' * 90)\n"
+           "    print('PASS=1 | FAIL=0')\n"
+           "if '--self-test' in sys.argv:\n"
+           "    t()\n")
+    f = _tmpfile(src)
+    verdict, fb = h.channel_selftest(f, cfg)
+    os.unlink(f)
+    joined = "\n".join(fb)
+    check("v0413:overlong-name-still-malformed",
+          verdict == "fail" and "malformed" in joined
+          and "at most 80 characters" in joined,
+          f"verdict={verdict} {joined[-150:]}")
+
+    # 3. exemplar teaches the 3-tuple pattern and the relaxed rule
+    import localcoder.prompts as P
+    sysc = P.build_messages(dict(cfg), "b", "", 1, [])[0]["content"]
+    check("v0413:exemplar-teaches-3-tuple",
+          "for name, s, expected in tests:" in sysc
+          and "('basic_palindrome', 'racecar', True)" in sysc
+          and "pass the INPUT to the function, never the name" in sysc,
+          "3-tuple guidance missing from the exemplar")
+    check("v0413:exemplar-names-relaxed-rule",
+          "at most 80 characters" in sysc
+          and "single-token names like 'basic_print' are still the "
+              "safest" in sysc,
+          "relaxed naming rule missing from the exemplar")
+
+    # 4. version (the exact pin moved to the v0.4.14 fixture)
+    check("v0413:version-at-least-0413",
+          tuple(int(x) for x in h.APP_VERSION.split(".")) >= (0, 4, 13),
+          h.APP_VERSION)
+
+
+def test_v0414_fixes(cfg):
+    """v0.4.14: every DEFAULT_CONFIG key is reachable from the GUI
+    (a data-driven Settings dialog the battery holds to completeness),
+    a macOS-standard menubar mirrors the toolbar's actions, and the
+    agent phase names it when the deadline clamps a model call's bound
+    (the 20261203-205434 live run died as an anonymous 'timed out')."""
+    import ast
+
+    print("v0.4.14 settings + menubar + clamp naming")
+
+    # -- 1. SETTINGS_FIELDS covers DEFAULT_CONFIG exactly ----------------
+    gpath = os.path.join(ROOT, "localcoder", "gui.py")
+    with open(gpath, encoding="utf-8") as f:
+        gsrc = f.read()
+    tree = ast.parse(gsrc)
+    registry = None
+    for node in tree.body:              # module-level assignment
+        if (isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name)
+                        and t.id == "SETTINGS_FIELDS"
+                        for t in node.targets)):
+            registry = [e.elts[1].value for e in node.value.elts]
+    check("v0414:settings-registry-found",
+          registry is not None, "SETTINGS_FIELDS missing from gui.py")
+    cfg_keys = set(h.DEFAULT_CONFIG)
+    reg_keys = set(registry or [])
+    check("v0414:settings-cover-every-config-key",
+          cfg_keys <= reg_keys,
+          f"keys with no GUI field: {sorted(cfg_keys - reg_keys)}")
+    check("v0414:settings-no-unknown-keys",
+          reg_keys <= cfg_keys,
+          f"registry entries that are not config keys: "
+          f"{sorted(reg_keys - cfg_keys)}")
+    check("v0414:settings-no-duplicate-entries",
+          len(registry or []) == len(reg_keys),
+          f"{len(registry or [])} entries, {len(reg_keys)} unique keys")
+
+    # -- 2. the dialog validates and persists loudly ---------------------
+    check("v0414:settings-validation-named",
+          "must be a whole number" in gsrc
+          and "must be a number" in gsrc
+          and "_settings_apply" in gsrc and "on_settings" in gsrc,
+          "named number-validation or apply path missing")
+    check("v0414:settings-persist-plus-toolbar-refresh",
+          "save_config(self.cfg)" in gsrc and "_refresh_toolbar" in gsrc
+          and gsrc.count("_refresh_toolbar()") >= 2,
+          "settings must save and refresh the toolbar after apply "
+          "and reload")
+
+    # -- 3. the menubar mirrors the toolbar -----------------------------
+    for label in ("File", "Edit", "Run", "Server", "Library",
+                  "Config", "Help"):
+        check(f"v0414:menu-{label.lower()}",
+              f'add_cascade(label="{label}"' in gsrc,
+              f"the {label} menu is missing")
+    check("v0414:menubar-installed",
+          "self.root.config(menu=self.menubar)" in gsrc,
+          "the menubar is never attached to the window")
+    # (the menu wiring is checked per item on whitespace-collapsed
+    # source — the add_command calls wrap across lines, and a generic
+    # "command=self.on_run" match is satisfied by the toolbar button
+    # and let a detached menu item through mutation testing)
+    flat = " ".join(gsrc.split())
+    check("v0414:menus-share-handlers",
+          all(s in flat for s in (
+              'app.add_command(label="Settings…", '
+              'command=self.on_settings',
+              'm_cfg.add_command(label="Settings…", '
+              'command=self.on_settings',
+              'app.add_command(label=f"Quit {APP_NAME}", '
+              'command=self._on_close',
+              'm_file.add_command(label="Import document…", '
+              'command=self.on_import',
+              'm_run.add_command(label="Run", command=self.on_run',
+              'm_run.add_command(label="Stop", command=self.on_stop',
+              'm_run.add_command(label="Check server", '
+              'command=self.on_check',
+              'm_server.add_command(label="Start server", '
+              'command=self.on_start_server',
+              'm_server.add_command(label="Stop server", '
+              'command=self.on_stop_server',
+              'm_lib.add_command(label="Build index", '
+              'command=self.on_build_index')),
+          "a menu item stopped sharing its handler with the toolbar")
+    check("v0414:menu-key-bindings",
+          gsrc.count("bind_all(") >= 6,
+          "the accelerators need real key bindings")
+    check("v0414:menu-guards-not-stripped",
+          "CONFIG RELOAD REFUSED" in gsrc
+          and "runs_dir is not set" in gsrc,
+          "menu handlers must name their no-op branches")
+
+    # -- 4. the phase clamp is named before it can fire ------------------
+    rpath = os.path.join(ROOT, "localcoder", "runner.py")
+    with open(rpath, encoding="utf-8") as f:
+        rsrc = f.read()
+    check("v0414:clamp-named-in-source",
+          "clamped to" in rsrc and
+          "per_call < int(cfg[\"chat_timeout_s\"])" in rsrc,
+          "the agent phase must log when the deadline clamps a call")
+
+    # behavioral: a phase whose deadline is closer than the chat bound
+    # logs the clamp line, and a tool loop that cannot converge inside
+    # the deadline still dies with the named phase-timeout message.
+    # (A FINAL reply that lands slightly late is legitimate late
+    # convergence, not a foul — the deadline polices non-converging
+    # tool loops, so the probe uses one.)
+    def slow_chat(c, m, t, tools=None):
+        time.sleep(0.7)
+        return ("", {"prompt_tokens": 1, "completion_tokens": 1},
+                [{"id": "t", "function": {
+                    "name": "write_file",
+                    "arguments": json.dumps(
+                        {"path": "x.txt", "content": "x"})}}])
+    old_chat, old_ident = h.transport.chat, h.transport.check_identity
+    h.transport.chat = slow_chat
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+    logs = []
+    try:
+        scfg = dict(cfg, agent_mode=True, round_cap=1,
+                    runs_dir=tempfile.mkdtemp(prefix="lcr14-"),
+                    agent_max_tool_calls=12, chat_timeout_s=1200,
+                    agent_phase_timeout_s=2, ctx_warning_tokens=99999)
+        h.HarnessRun(scfg, "brief", "", logs.append, lambda: None).run()
+    finally:
+        h.transport.chat = old_chat
+        h.transport.check_identity = old_ident
+    joined = "\n".join(logs)
+    check("v0414:clamp-logged-live",
+          "bound is clamped to" in joined, joined[:400])
+    check("v0414:phase-timeout-still-named",
+          "AGENT PHASE TIMED OUT" in joined
+          and "RUN CLEAN" not in joined, joined[-200:])
+
+    # -- 5. version pin (moved to the v0.4.15 fixture)
+    check("v0414:version-at-least-0414",
+          tuple(int(x) for x in h.APP_VERSION.split(".")) >= (0, 4, 14),
+          h.APP_VERSION)
+
+
+def test_v0415_fixes(cfg):
+    """v0.4.15: OS-level containment for run_command (macOS seatbelt
+    via sandbox-exec; workspace-only writes, no network in offline
+    mode) with a loud refusal when the binary is missing — never a
+    silent downgrade to the word denylist. Plus GitHub Actions CI."""
+    print("v0.4.15 run_command OS sandbox")
+
+    # -- 1. config default: opt-in until validated live on macOS ------
+    check("v0415:sandbox-default-off",
+          h.DEFAULT_CONFIG.get("agent_sandbox") is False,
+          repr(h.DEFAULT_CONFIG.get("agent_sandbox")))
+
+    # -- 2. the profile: workspace writes allowed, everything else
+    #       denied, network denied only in offline mode --------------
+    ws = tempfile.mkdtemp(prefix="lcsb-")
+    off = h.tools._sandbox_profile(ws, "offline")
+    open_mode = h.tools._sandbox_profile(ws, "open")
+    check("v0415:profile-version-and-default",
+          off.startswith("(version 1)\n(allow default)"), off[:60])
+    check("v0415:profile-workspace-write-allowed",
+          f'(allow file-write* (subpath "{ws}"))' in off
+          and '(allow file-write* (literal "/dev/null"))' in off,
+          off)
+    check("v0415:profile-writes-otherwise-denied",
+          "(deny file-write*)" in off, off)
+    check("v0415:profile-network-denied-offline-only",
+          "(deny network*)" in off and "(deny network*)" not in open_mode,
+          "offline must deny network; fetch/open must not")
+
+    # -- 3. sandbox on, binary missing: loud refusal, never a silent
+    #       downgrade to the denylist -------------------------------
+    old_find = h.tools._find_sandbox_exec
+    h.tools._find_sandbox_exec = lambda: None
+    try:
+        r = h.tool_execute(ws=ws, cfg=dict(cfg, agent_sandbox=True),
+                           name="run_command", args={"command": "echo hi"})
+        check("v0415:missing-binary-refused",
+              r.startswith("ERROR") and "sandbox-exec" in r
+              and "agent_sandbox=false" in r, r[:120])
+    finally:
+        h.tools._find_sandbox_exec = old_find
+
+    # -- 4. arg wiring: a fake sandbox-exec must receive the profile
+    #       and exec the real command ---------------------------------
+    shim = os.path.join(ws, "sandbox-exec")
+    with open(shim, "w") as f:
+        f.write("#!/usr/bin/env python3\n"
+                "import os\n"
+                "import sys\n"
+                "log = repr(sys.argv[1:])\n"
+                # v0.4.17: the profile arrives as a FILE path; dump its
+                # content now — _run_sandboxed unlinks it after the run
+                "try:\n"
+                "    log += chr(10) + '===PROFILE===' + chr(10) "
+                "+ open(sys.argv[2]).read()\n"
+                "except OSError:\n"
+                "    log += chr(10) + '===PROFILE=== (unreadable)'\n"
+                f"open({shim + '.log'!r}, 'w').write(log)\n"
+                "os.execv('/bin/bash', sys.argv[3:])\n")
+    os.chmod(shim, 0o755)
+    import shutil as _shutil
+    h.tools._find_sandbox_exec = lambda: shim
+    try:
+        r = h.tool_execute(ws=ws, cfg=dict(cfg, agent_sandbox=True),
+                           name="run_command", args={"command": "echo hi"})
+        check("v0415:sandboxed-command-runs",
+              "exit=0" in r and "hi" in r, r[:120])
+        # crash-proof (mutation testing crashed this very check on
+        # an unparsable log): a regression is a named FAIL, never a
+        # traceback out of the battery
+        try:
+            log = open(shim + ".log").read()
+            argv_s, sep, profile_s = log.partition("\n===PROFILE===\n")
+            argv = eval(argv_s)
+            good = (sep and argv[0] == "-f"
+                    and argv[2] == "/bin/bash" and argv[3] == "-c"
+                    and argv[4] == "echo hi" and profile_s == off)
+        except Exception as exc:              # noqa: BLE001
+            good, log = False, f"unparsable shim log: {exc!r}"
+        # v0.4.17: profile goes by FILE (-f), not by argv string (-p)
+        check("v0415:profile-passed-as-file", good, log[:200])
+    finally:
+        h.tools._find_sandbox_exec = old_find
+
+    # -- 5. sandbox off: the old denylist path is unchanged ---------
+    r = h.tool_execute(ws=ws, cfg=dict(cfg, agent_sandbox=False),
+                       name="run_command", args={"command": "echo hi"})
+    check("v0415:sandbox-off-still-runs",
+          "exit=0" in r and "hi" in r, r[:120])
+
+    # -- 6. opportunistic live probe: when a REAL sandbox-exec exists
+    #       (macOS runners, Zeus), an offline command must run inside
+    #       the real seatbelt and succeed ---------------------------
+    real = h.tools._find_sandbox_exec()
+    if real:
+        r = h.tool_execute(ws=ws, cfg=dict(cfg, agent_sandbox=True),
+                           name="run_command",
+                           args={"command": "echo sandboxed-ok"})
+        check("v0415:live-sandbox-run", "sandboxed-ok" in r, r[:200])
+        # and the profile must actually confine: a write outside the
+        # workspace is denied by the seatbelt itself
+        r = h.tool_execute(
+            ws=ws, cfg=dict(cfg, agent_sandbox=True),
+            name="run_command",
+            args={"command": "touch /tmp/lc-sandbox-escape-test"})
+        # v0.4.17: this check used to pass vacuously — a sandbox-exec
+        # error also produced "not exit=0". A broken sandbox must FAIL.
+        check("v0415:live-sandbox-blocks-escape",
+              "exit=0" not in r and "sandbox-exec" not in r,
+              r[:200])
+        if "lc-sandbox-escape-test" not in os.listdir("/tmp"):
+            pass  # good; nothing to clean
+        else:
+            os.unlink("/tmp/lc-sandbox-escape-test")
+    else:
+        # not silent: the skip is a named pass with the reason
+        check("v0415:live-sandbox-run",
+              True, "sandbox-exec absent on this platform — live "
+              "probe covered on macOS runners instead")
+
+    # -- 7. version pin (newest fixture owns the exact pin) ----------
+    # exact pin moved to the v0.4.16 fixture
+    check("v0415:version-at-least-0415",
+          tuple(int(x) for x in h.APP_VERSION.split(".")) >= (0, 4, 15),
+          h.APP_VERSION)
+
+
+def test_v0416_fixes(cfg):
+    """v0.4.16: CI run 47198919628 (macos-26 arm64) failed and then
+    CRASHED. Root cause: the GitHub runner exports http_proxy with no
+    no_proxy exception for 127.0.0.1, so urllib's default opener sent
+    the loopback health probe to a dead proxy for 8s while the server
+    was healthy — start_server returned None and the battery died in
+    a traceback instead of naming the failure. Three fixes: loopback
+    traffic never uses env proxies; start failures name their first
+    probe error; the battery treats a failed start as named FAILs,
+    never a crash."""
+    print("v0.4.16 loopback-proxy bypass + crash guards")
+    import http.server
+    import threading
+    from localcoder import transport as T
+    import localcoder.server as S
+
+    # -- 1. a real local server behind hostile proxy env -----------
+    class _H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps(
+                {"data": [{"id": "proxy-fixture-model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _H)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    saved = {k: os.environ.get(k) for k in
+             ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY",
+              "no_proxy", "NO_PROXY")}
+    try:
+        for k in ("http_proxy", "https_proxy", "HTTP_PROXY",
+                  "HTTPS_PROXY"):
+            os.environ[k] = "http://127.0.0.1:9"   # dead proxy
+        for k in ("no_proxy", "NO_PROXY"):
+            os.environ.pop(k, None)
+
+        ok, msg = S._probe(port)
+        check("v0416:probe-ignores-proxy-env", ok,
+              f"probe said: {msg!r} (hostile proxy env must not "
+              f"poison a loopback health check)")
+
+        # crash-proof: a regression here must be a named FAIL, never
+        # a traceback out of the battery (mutation testing caught the
+        # fixture itself crashing on HTTPError 403 from the dead proxy)
+        try:
+            resp = T.http_json("GET",
+                               f"http://127.0.0.1:{port}/v1/models",
+                               None, "", 5)
+            ids = [i.get("id") for i in resp.get("data", [])]
+            err = ""
+        except Exception as exc:             # noqa: BLE001
+            ids, err = [], repr(exc)
+        check("v0416:transport-loopback-bypass",
+              "proxy-fixture-model" in ids,
+              f"{err or repr(ids)[:100]} (loopback traffic must "
+              f"bypass env proxies)")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        srv.shutdown()
+
+    # -- 2. loopback classification ---------------------------------
+    check("v0416:loopback-classification",
+          T._is_loopback("http://127.0.0.1:8080/v1/models")
+          and T._is_loopback("http://localhost:8080/x")
+          and T._is_loopback("http://[::1]:8080/x")
+          and not T._is_loopback("http://example.com/x")
+          and not T._is_loopback("http://192.168.0.1/x"),
+          "127.0.0.1/localhost/::1 are loopback; hosts are not")
+
+    # -- 3. start failure names its first probe error --------------
+    ssrc = open(os.path.join(ROOT, "localcoder", "server.py")).read()
+    check("v0416:first-probe-error-named",
+          "first_err" in ssrc and "First probe error" in ssrc,
+          "'not healthy after Ns' alone hides the cause")
+
+    # -- 4. a start failure FAILS the battery, never crashes it ----
+    g = sys.modules[__name__].__dict__
+    pre = (g["PASS"], g["FAIL"], list(g["FAILURES"]))
+    real_start = S.start_server
+    S.start_server = lambda *a, **k: None
+    try:
+        crashed = None
+        try:
+            test_server(cfg)
+        except Exception as exc:            # noqa: BLE001
+            crashed = exc
+        check("v0416:start-failure-no-crash", crashed is None,
+              f"battery crashed: {crashed!r} — a crashed battery is "
+              f"a named FAIL, never a traceback")
+        check("v0416:start-failure-named",
+              "srv:clean-stop" in g["FAILURES"],
+              "dependent checks must be named FAILs")
+    finally:
+        S.start_server = real_start
+        # undo the deliberately-induced failures so the battery's own
+        # verdict reflects reality, not the fixture's sabotage
+        g["PASS"], g["FAIL"] = pre[0], pre[1]
+        g["FAILURES"][:] = pre[2]
+
+    # -- 5. version pin (newest fixture owns the exact pin) --------
+    # exact pin moved to the v0.4.17 fixture
+    check("v0416:version-at-least-0416",
+          tuple(int(x) for x in h.APP_VERSION.split(".")) >= (0, 4, 16),
+          h.APP_VERSION)
+
+
+
+def test_v0417_fixes(cfg):
+    """v0.4.17: two macOS-26 CI mysteries need named isolation.
+
+    On the macos-26 arm64 runner (CI run for 6d86296), subprocess
+    fake servers HELD their ports (a later bind died on EADDRINUSE)
+    yet every urllib probe to 127.0.0.1:18xxx was refused — while the
+    in-process v0416 fixture server on an ephemeral port was
+    reachable and passed. This fixture isolates exactly that: can
+    _probe reach a SUBPROCESS-served loopback server, on a free port
+    and on the fixed 18xx ports? Plus the seatbelt -f fix and the
+    raw-TCP probe detail in start_server's failure log."""
+    print("v0.4.17 subprocess-probe isolation + seatbelt -f")
+    import localcoder.server as S
+
+    def _free_port():
+        s = __import__("socket").socket()
+        s.bind(("127.0.0.1", 0))
+        p = s.getsockname()[1]
+        s.close()
+        return p
+
+    def _probe_subprocess_on(port, name, tag):
+        td = tempfile.mkdtemp(prefix="lc17-")
+        binp = os.path.join(td, f"fake{port}")
+        _fake_server_bin(binp, "healthy", port)
+        proc = subprocess.Popen([binp, "--port", str(port)])
+        try:
+            deadline = time.time() + 8
+            ok = False
+            msg = "never probed"
+            while time.time() < deadline:
+                ok, msg = S._probe(port)
+                if ok:
+                    break
+                time.sleep(0.5)
+            check(name, ok,
+                  f"probe to subprocess server on {port}: {msg!r} "
+                  f"(port held by a subprocess yet urllib refused it "
+                  f"on the macOS-26 runner — raw TCP will say which "
+                  f"layer lies)")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            __import__("shutil").rmtree(td, ignore_errors=True)
+
+    # 1. subprocess server on a free (ephemeral) port
+    _probe_subprocess_on(_free_port(),
+                         "v0417:probe-reaches-subprocess-ephemeral", "eph")
+    # 2. subprocess server on the fixed port class the macOS failures
+    #    live in (occupied-port is a named FAIL, not a crash)
+    _probe_subprocess_on(18120,
+                         "v0417:probe-reaches-subprocess-18xxx", "18120")
+
+    # 3. raw-TCP probe detail is wired into the failure log
+    ssrc = open(os.path.join(ROOT, "localcoder", "server.py")).read()
+    check("v0417:raw-probe-in-failure-log",
+          "Raw probe:" in ssrc and "create_connection" in ssrc,
+          "the 'not healthy' log must name the raw TCP result too")
+
+    # 4. seatbelt profile goes by file, not by argv string
+    tsrc = open(os.path.join(ROOT, "localcoder", "tools.py")).read()
+    check("v0417:seatbelt-profile-by-file",
+          '"-f", pf.name' in tsrc and '"-p", profile' not in tsrc,
+          "macOS 26 sandbox-exec rejects -p profiles "
+          "(string-set! error)")
+
+    # 5. version pin (newest fixture owns the exact pin)
+    # exact pin moved to the v0.4.18 fixture
+    check("v0417:version-at-least-0417",
+          tuple(int(x) for x in h.APP_VERSION.split(".")) >= (0, 4, 17),
+          h.APP_VERSION)
+
+
+
+def test_v0418_fixes(cfg):
+    """v0.4.18: audit fidelity after the 20261203-224844 live run,
+    where the agent twice failed extraction and the log could not
+    say WHY (arg names only, transcript discarded). The scripted twin
+    of that run: the model writes the WRONG filename in round 1, gets
+    a re-round that names the workspace, and recovers in round 2."""
+    print("v0.4.18 transcript persistence + named-workspace re-round")
+    cfg = dict(cfg, agent_mode=True,
+               runs_dir=tempfile.mkdtemp(prefix="lcruns18-"),
+               agent_max_tool_calls=4, round_cap=3)
+    seq = [
+        # round 1: writes the WRONG filename, reply has no code block
+        {"content": "", "usage": {"prompt_tokens": 10,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t1", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "solution.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        {"content": "done, see solution.py",
+         "usage": {"prompt_tokens": 20, "completion_tokens": 2},
+         "tool_calls": []},
+        # round 2: writes the required file, clean
+        {"content": "", "usage": {"prompt_tokens": 10,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t2", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "program.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        {"content": "final", "usage": {"prompt_tokens": 20,
+                                       "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+    seen_rounds = []
+
+    def fake_chat(c, m, t_, tools=None):
+        seen_rounds.append([str(x) for x in m])
+        msg = seq.pop(0)
+        return (msg["content"], msg["usage"], msg["tool_calls"])
+
+    orig_chat, orig_ident = h.transport.chat, h.transport.check_identity
+    h.transport.chat = fake_chat
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+    logs = []
+    try:
+        run = h.HarnessRun(cfg, "brief", "", logs.append, lambda: None)
+        run.run()
+    finally:
+        h.transport.chat = orig_chat
+        h.transport.check_identity = orig_ident
+    joined = chr(10).join(logs)
+
+    # 1. the failure names what the agent actually wrote
+    exlines = [l for l in logs if "EXTRACTION" in l]
+    check("v0418:wrong-filename-named",
+          exlines and "workspace contains: solution.py" in exlines[-1],
+          exlines[-1][-160:] if exlines else "no extraction line")
+
+    # 2. the re-round TELLS the model the workspace contents
+    reround_msg = " ".join(seen_rounds[2]) if len(seen_rounds) > 2 else ""
+    check("v0418:reround-names-workspace",
+          "solution.py" in reround_msg and "program.py" in reround_msg,
+          reround_msg[-200:])
+
+    # 3. the run log shows tool VALUES, not just argument names
+    wlines = [l for l in logs if "tool: write_file" in l]
+    check("v0418:tool-log-shows-path",
+          any('path="solution.py"' in l for l in wlines),
+          wlines[-1][-80:] if wlines else "no write_file line")
+
+    # 4. the transcript is persisted with calls AND results
+    rundir = None
+    for line in logs:
+        if "run directory:" in line:
+            rundir = line.split("run directory:")[1].strip()
+    tpath = os.path.join(rundir, "round-1-agent-transcript.json") if rundir else None
+    good, detail = False, "no transcript file"
+    if tpath and os.path.exists(tpath):
+        tr = open(tpath, encoding="utf-8").read()
+        good = ('"path": "solution.py"' in tr
+                and "wrote" in tr
+                and GOOD_PROGRAM[:20] not in tr)   # payload elided
+        if not good:
+            detail = tr[-160:]
+    check("v0418:transcript-persisted", good, detail)
+
+    # 5. the run recovers once the message names the workspace
+    check("v0418:recovers-round-2", "RUN CLEAN at round 2" in joined,
+          joined[-200:])
+
+    # 6. version pin (newest fixture owns the exact pin)
+    # exact pin moved to the v0.4.19 fixture
+    check("v0418:version-at-least-0418",
+          tuple(int(x) for x in h.APP_VERSION.split(".")) >= (0, 4, 18),
+          h.APP_VERSION)
+
+
+
+def test_v0419_fixes(cfg):
+    """v0.4.19: the artifact filename comes from the brief. The
+    20261203-224844 live run burned 8 rounds demanding program.py
+    while the brief said palindrome.py — the model complied with the
+    brief and the harness called it a failure. The harness was
+    wrong; now it takes the target from the brief (default
+    program.py) and names it everywhere."""
+    print("v0.4.19 brief-named artifact target")
+    from localcoder.runner import _target_file as target_of
+
+    # 1. target resolution
+    check("v0419:target-from-brief",
+          target_of("Write a function to palindrome.py there.")
+          == "palindrome.py"
+          and target_of("Write foo-bar2.py and test it")
+          == "foo-bar2.py"
+          and target_of("no filename here") == "program.py"
+          and target_of("") == "program.py",
+          repr(target_of("to palindrome.py")))
+
+    # 2. the scripted twin of the live run: brief names palindrome.py,
+    #    model writes palindrome.py -> RUN CLEAN at round 1
+    cfg2 = dict(cfg, agent_mode=True,
+                runs_dir=tempfile.mkdtemp(prefix="lcruns19-"),
+                agent_max_tool_calls=4, round_cap=2)
+    seq = [
+        {"content": "", "usage": {"prompt_tokens": 10,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t1", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "palindrome.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        {"content": "done", "usage": {"prompt_tokens": 20,
+                                      "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+
+    def fake_chat(c, m, t_, tools=None):
+        msg = seq.pop(0)
+        return (msg["content"], msg["usage"], msg["tool_calls"])
+
+    orig_chat, orig_ident = h.transport.chat, h.transport.check_identity
+    h.transport.chat = fake_chat
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+    logs = []
+    try:
+        run = h.HarnessRun(
+            cfg2,
+            "Write a function is_palindrome(s) that ignores case and "
+            "spaces to palindrome.py. Self-test it.",
+            "", logs.append, lambda: None)
+        run.run()
+    finally:
+        h.transport.chat = orig_chat
+        h.transport.check_identity = orig_ident
+    joined = chr(10).join(logs)
+    check("v0419:target-logged",
+          "artifact target: palindrome.py (named in brief)" in joined,
+          [l for l in logs if "artifact target" in l][-1:])
+    check("v0419:brief-named-run-clean",
+          "RUN CLEAN at round 1" in joined, joined[-200:])
+
+    # 3. extraction fail names the BRIEF's target, not a hardcoded one
+    seq2 = [
+        {"content": "", "usage": {"prompt_tokens": 10,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t1", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "solution.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        {"content": "done", "usage": {"prompt_tokens": 20,
+                                      "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+    h.transport.chat = lambda c, m, t_, tools=None: (
+        (lambda msg: (msg["content"], msg["usage"],
+                      msg["tool_calls"]))(seq2.pop(0)))
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+    logs2 = []
+    try:
+        run2 = h.HarnessRun(
+            dict(cfg2, round_cap=1),
+            "Write a function to palindrome.py and self-test it.",
+            "", logs2.append, lambda: None)
+        run2.run()
+    finally:
+        h.transport.chat = orig_chat
+        h.transport.check_identity = orig_ident
+    joined2 = chr(10).join(logs2)
+    check("v0419:extraction-fail-names-brief-target",
+          "palindrome.py was never written" in joined2
+          and "workspace contains: solution.py" in joined2,
+          [l for l in logs2 if "EXTRACTION" in l][-1:])
+
+    # 4. version floor (the newest fixture owns the exact pin)
+    check("v0419:version-at-least-0419",
+          tuple(int(x) for x in h.APP_VERSION.split(".")[:3])
+          >= (0, 4, 19), h.APP_VERSION)
+
+
+
+
+
+def test_v0420_fixes(cfg):
+    """v0.4.20: bare-string seatbelt profile + agent preflight. The
+    Zeus bisect proved macOS 26 sandbox-exec rejects the
+    (subpath (string "...")) wrapper (exit 65 string-set!); bare
+    strings compile and run. And when the seatbelt cannot run, the
+    run is refused loudly before the model burns a single call —
+    never a silent denylist downgrade."""
+    print("v0.4.20 bare-string seatbelt + preflight")
+    import subprocess
+
+    # 1. static: the profile emits bare strings, no (string ...) wrapper
+    ws = tempfile.mkdtemp(prefix="lcsb20-")
+    off = h.tools._sandbox_profile(ws, "offline")
+    check("v0420:profile-bare-strings",
+          f'(allow file-write* (subpath "{ws}"))' in off
+          and '(allow file-write* (literal "/dev/null"))' in off
+          and "(subpath (string" not in off
+          and "(literal (string" not in off,
+          off)
+
+    # 2. broken sandbox: the exact Zeus failure refuses the run loudly
+    shim = os.path.join(ws, "sandbox-exec-broken")
+    with open(shim, "w") as f:
+        f.write("#!/bin/bash\n"
+                "echo 'sandbox-exec: string-set!: argument 3 must be: "
+                "character' >&2\n"
+                "exit 65\n")
+    os.chmod(shim, 0o755)
+    cfg2 = dict(cfg, agent_mode=True, agent_sandbox=True,
+                runs_dir=tempfile.mkdtemp(prefix="lcruns20-"),
+                agent_max_tool_calls=4, round_cap=2)
+
+    def boom(c, m, t_, tools=None):
+        raise AssertionError("the model must never be invoked when "
+                             "the seatbelt is broken")
+    orig_chat, orig_ident = h.transport.chat, h.transport.check_identity
+    orig_find = h.tools._find_sandbox_exec
+    h.tools._find_sandbox_exec = lambda: shim
+    h.transport.chat = boom
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+    logs = []
+    try:
+        run = h.HarnessRun(
+            cfg2, "Write a function to palindrome.py. Self-test it.",
+            "", logs.append, lambda: None)
+        run.run()
+    finally:
+        h.transport.chat = orig_chat
+        h.transport.check_identity = orig_ident
+        h.tools._find_sandbox_exec = orig_find
+    joined = chr(10).join(logs)
+    check("v0420:broken-sandbox-refuses-run",
+          "AGENT RUN REFUSED" in joined
+          and "string-set!" in joined
+          and "Untick agent_sandbox" in joined,
+          [l for l in logs if "REFUSED" in l][-1:])
+    # the round-1 banner prints BEFORE the phase starts, so it
+    # legitimately appears; the certificate is that the refusal
+    # STOPS the run: no ROUND 2 is ever generated, no RUN CLEAN.
+    check("v0420:broken-sandbox-refusal-stops-run",
+          "ROUND 2" not in joined and "RUN CLEAN" not in joined,
+          [l for l in logs if "ROUND" in l or "RUN CLEAN" in l][-2:])
+
+    # 3. good sandbox: preflight OK, the run proceeds
+    good = os.path.join(ws, "sandbox-exec-good")
+    with open(good, "w") as f:
+        f.write("#!/bin/bash\n"
+                'if [ "$1" = "-f" ]; then shift 2; fi\n'
+                'exec "$@"\n')
+    os.chmod(good, 0o755)
+    seq = [
+        {"content": "", "usage": {"prompt_tokens": 10,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t1", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "palindrome.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        {"content": "done", "usage": {"prompt_tokens": 20,
+                                      "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+
+    def fake_chat(c, m, t_, tools=None):
+        msg = seq.pop(0)
+        return (msg["content"], msg["usage"], msg["tool_calls"])
+    h.tools._find_sandbox_exec = lambda: good
+    h.transport.chat = fake_chat
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+    logs2 = []
+    try:
+        run2 = h.HarnessRun(
+            cfg2, "Write a function to palindrome.py. Self-test it.",
+            "", logs2.append, lambda: None)
+        run2.run()
+    finally:
+        h.transport.chat = orig_chat
+        h.transport.check_identity = orig_ident
+        h.tools._find_sandbox_exec = orig_find
+    joined2 = chr(10).join(logs2)
+    check("v0420:preflight-passes-run-proceeds",
+          "preflight OK" in joined2
+          and "RUN CLEAN at round 1" in joined2,
+          [l for l in logs2 if "preflight" in l or "RUN CLEAN" in l])
+
+    # 4. version floor (the newest fixture owns the exact pin)
+    check("v0420:version-at-least-0420",
+          tuple(int(x) for x in h.APP_VERSION.split(".")[:3])
+          >= (0, 4, 20), h.APP_VERSION)
+
+
+def test_v0421_fixes(cfg):
+    """v0.4.21: the self-test crash message names the exact command the
+    harness runs (the 20261204-004645 live run doomed five rounds: the
+    model put a correct --self-test guard in program.py while the
+    harness ran the target, and the old message blamed ANSI codes);
+    and stacked briefs are detected and named at run start."""
+    print("v0.4.21 self-test command naming + stacked-brief warning")
+    from localcoder import channels
+
+    # 1. function-only target -> message names the exact command
+    d = tempfile.mkdtemp(prefix="lcst21-")
+    path = os.path.join(d, "palindrome.py")
+    with open(path, "w") as f:
+        f.write("def is_palindrome(s):\n"
+                "    return s == s[::-1]\n")
+    verdict, lines = channels.channel_selftest(path, cfg)
+    joined = chr(10).join(lines)
+    check("v0421:selftest-crash-names-command",
+          verdict == "crashed"
+          and f"`{cfg['python_bin']} palindrome.py --self-test`" in joined
+          and "in the target file itself" in joined
+          and "no output" in joined,
+          lines[:1])
+
+    # 2. output but no verdict lines -> the command is still named
+    path2 = os.path.join(d, "noisy.py")
+    with open(path2, "w") as f:
+        f.write("print('hello')\n")
+    verdict2, lines2 = channels.channel_selftest(path2, cfg)
+    joined2 = chr(10).join(lines2)
+    check("v0421:selftest-noisy-crash-names-command",
+          verdict2 == "crashed"
+          and f"The harness runs exactly: "
+          f"{cfg['python_bin']} noisy.py --self-test" in joined2,
+          lines2[:1])
+
+    # 3. a clean guard still passes through the same gate
+    path3 = os.path.join(d, "clean.py")
+    with open(path3, "w") as f:
+        f.write(GOOD_PROGRAM)
+    verdict3, lines3 = channels.channel_selftest(path3, cfg)
+    check("v0421:selftest-clean-still-clean",
+          verdict3 == "clean", (verdict3, lines3[:2]))
+
+    # 4. stacked briefs are named loudly at run start
+    cfg2 = dict(cfg, agent_mode=True,
+                runs_dir=tempfile.mkdtemp(prefix="lcruns21-"),
+                round_cap=1)
+    seq = [
+        {"content": "done", "usage": {"prompt_tokens": 10,
+                                      "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+
+    def fake_chat(c, m, t_, tools=None):
+        msg = seq.pop(0)
+        return (msg["content"], msg["usage"], msg["tool_calls"])
+    stacked = (
+        "Using write_file, save the function to palindrome.py.\n"
+        "Write a python function that prints hello\n"
+        "Write a function is_palindrome(s) in palindrome.py. "
+        "Self-test it.\n"
+        "Write a function safe_divide(a, b). Self-test it.")
+    orig_chat, orig_ident = h.transport.chat, h.transport.check_identity
+    h.transport.chat = fake_chat
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+    logs = []
+    try:
+        run = h.HarnessRun(cfg2, stacked, "", logs.append, lambda: None)
+        run.run()
+    finally:
+        h.transport.chat = orig_chat
+        h.transport.check_identity = orig_ident
+    joined3 = chr(10).join(logs)
+    check("v0421:stacked-brief-warning",
+          "WARNING: the brief looks like 4 stacked briefs" in joined3
+          and "New Brief" in joined3,
+          [l for l in logs if "stacked" in l][-1:])
+
+    # 5. a single brief does not trigger the warning
+    seq.append({"content": "done",
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+                "tool_calls": []})
+    logs2 = []
+    h.transport.chat = fake_chat
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+    try:
+        run2 = h.HarnessRun(
+            cfg2, "Write a function is_palindrome(s) in palindrome.py. "
+            "Self-test it.", "", logs2.append, lambda: None)
+        run2.run()
+    finally:
+        h.transport.chat = orig_chat
+        h.transport.check_identity = orig_ident
+    check("v0421:single-brief-no-warning",
+          "stacked briefs" not in chr(10).join(logs2),
+          [l for l in logs2 if "stacked" in l][-1:])
+
+    # 6. version pin (newest fixture owns the exact pin)
+    check("v0421:version-bumped", h.APP_VERSION == "0.4.21",
+          h.APP_VERSION)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

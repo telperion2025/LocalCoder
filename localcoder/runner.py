@@ -492,6 +492,25 @@ class HarnessRun(threading.Thread):
         brief_path = os.path.join(run_dir, "brief.txt")
         with open(brief_path, "w", encoding="utf-8") as f:
             f.write(self.brief + "\n")
+        # v0.4.21: stacked-brief detection. Two live runs (20261203-
+        # 224844, 20261204-004645) shipped ~12 briefs pasted on top
+        # of each other in the GUI field; nothing in the harness ever
+        # names it, so the model is handed contradictory tasks.
+        try:
+            n_tasks = len([
+                ln for ln in self.brief.splitlines()
+                if re.match(r"\s*(write|using|explore|create|build|"
+                            r"implement|fix|refactor)\b", ln, re.I)])
+        except Exception:
+            n_tasks = 0
+        if n_tasks >= 2:
+            self.log(
+                f"WARNING: the brief looks like {n_tasks} stacked "
+                "briefs (multiple imperative task lines). Only the "
+                f"first named .py file ({self.target}) is the "
+                "artifact target, and the model will see every line "
+                "as part of one task. Clear the brief field "
+                "(File → New Brief) and paste a single brief.")
         self.log(f"artifact target: {self.target} "
                  + ("(named in brief)" if self.target != "program.py"
                     else "(default: not named in brief)"))

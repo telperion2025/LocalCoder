@@ -80,7 +80,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 270-check regression battery: channel fixtures (clean, honest-fail,
+A 276-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -155,7 +155,7 @@ localcoder/
   library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
-tests/run_tests.py         270-check regression battery (headless)
+tests/run_tests.py         276-check regression battery (headless)
 .github/workflows/tests.yml CI: the battery on ubuntu + macOS runners
 ```
 
@@ -166,7 +166,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.20 (bare-string seatbelt profile + agent preflight).
+its own project home. Version: v0.4.21 (self-test command naming + stacked-brief warning).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -436,6 +436,45 @@ v0.4.14 (Settings dialog + menubar):
   logs the clamp and still dies with the named phase-timeout message;
   each guard was mutation-tested (registry minus one key, handler
   rename, clamp-line removal — each a named FAIL).
+
+v0.4.21 (self-test command naming + stacked-brief warning):
+- Run 20261204-004645 (v0.4.20 live, agent_sandbox ON): the seatbelt
+  finally worked — preflight OK every round, zero exit=65s, the
+  model's python3 heredoc self-verifications ran under the real
+  sandbox (exit 0, correct results). But the run still doomed five
+  rounds on SELF-TEST CRASHED "(no output at all)": the model put a
+  correct --self-test guard in program.py while the harness runs the
+  guard against the artifact target (palindrome.py, function-only),
+  and the crash message blamed ANSI color codes — a diagnosis that
+  points away from the real fix. The model was right; the harness
+  was wrong, again.
+- The crash message now names the exact command the harness runs
+  ("SELF-TEST CRASHED — `python3 palindrome.py --self-test`
+  produced no output at all ... put the guarded self-test ... in
+  the target file itself, not in a separate file or a run_command
+  heredoc"), with a separate form when output exists but carries no
+  verdict lines.
+- Stacked-brief detection at run start: two live runs (224844,
+  004645) shipped ~12 briefs pasted on top of each other in the GUI
+  field. Nothing in the harness ever named it. Now a run that sees
+  multiple imperative task lines logs "WARNING: the brief looks
+  like N stacked briefs ... Clear the brief field (File → New
+  Brief) and paste a single brief." (a warning, not a refusal — the
+  target still resolves from the first named .py).
+- Tooling incident, named per doctrine: commit 44d99a3 accidentally
+  shipped a truncated tests/run_tests.py (a 64KB unpaged file read
+  during the push; the post-push "verification" compared two
+  truncated copies). The intact battery was reconstructed from the
+  commit diff and is byte-verified against the 6d45c94 parent.
+  Push reads of large files are now paged; verification uses the
+  connector's full sha-keyed fetch.
+- Battery: 276 checks. The v0421 fixtures cover the crash message
+  (function-only target, noisy target, clean target) and the
+  stacked-brief warning (fires on 4 stacked briefs, silent on one).
+  Mutation-tested: removing the command name from the crash message
+  and disabling the stacked-brief warning each fail their checks by
+  name. The v0420 fixture is rebuilt on the restored base (its
+  good-sandbox check now also fakes the identity guard).
 
 v0.4.20 (bare-string seatbelt profile + agent preflight):
 - Run 20261204-000204 exposed the real v0.4.17 bug: agent_sandbox ON,

@@ -175,15 +175,41 @@ def channel_selftest(path, cfg):
     if not passes and not fails:
         detail = output.strip()[-2000:]
         verdict = "crashed"
-        lines = [
-            "SELF-TEST CRASHED — it produced no PASS and no FAIL lines. "
-            "It likely raised an exception before printing anything, or "
-            "decorated its verdict lines so they no longer start with "
-            "plain 'PASS '/'FAIL ' (e.g. ANSI color codes). Print "
-            "verdict lines plain.",
-            "--- program output / traceback ---",
-            detail or "(no output at all)",
-        ]
+        # v0.4.21: name the exact command the harness runs so the model
+        # can see WHICH file must carry the guard. The 20261204-004645
+        # live run doomed five rounds because the model put a correct
+        # --self-test guard in a different file while the harness ran
+        # the target, and the old message blamed ANSI codes.
+        cmd_desc = " ".join(
+            [cfg["python_bin"], os.path.basename(path)]
+            + ([cfg["self_test_arg"]] if cfg.get("self_test_arg") else []))
+        if detail:
+            lines = [
+                "SELF-TEST CRASHED — it produced no PASS and no FAIL "
+                "lines. It likely raised an exception before printing "
+                "anything, or decorated its verdict lines so they no "
+                "longer start with plain 'PASS '/'FAIL ' (e.g. ANSI "
+                "color codes). Print verdict lines plain.",
+                f"The harness runs exactly: {cmd_desc}",
+                "--- program output / traceback ---",
+                detail,
+            ]
+        else:
+            guard = cfg.get("self_test_arg") or "--self-test"
+            lines = [
+                f"SELF-TEST CRASHED — `{cmd_desc}` produced no output "
+                "at all: no PASS/FAIL lines and nothing printed. The "
+                "harness runs exactly that command against the "
+                "artifact target. If the target file only defines "
+                "functions, it has no self-test guard — put the "
+                f"guarded self-test (the '{guard}' code path printing "
+                "'PASS <name>' / 'FAIL <name>: ...' and the "
+                "'PASS=<n> | FAIL=<m>' summary) in the target file "
+                "itself, not in a separate file or a run_command "
+                "heredoc.",
+                "--- program output / traceback ---",
+                "(no output at all)",
+            ]
         return verdict, lines
 
     # Channel D (2026-12-03 review, cycle 3): the program's own exit
