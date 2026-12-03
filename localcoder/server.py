@@ -110,7 +110,8 @@ def start_server(cfg, log_fn):
     ok, msg = _probe(port)
     if ok:
         log(f"a server is already answering on port {port} ({msg}) — "
-            "using it; LocalCoder will not manage or stop it.")
+            "using it; LocalCoder will not manage or stop it. Press "
+            "Check server to sync the model name.")
         return ServerHandle(None, port, external=True)
 
     cmd = [resolved, "-m", model,
@@ -166,6 +167,20 @@ def start_server(cfg, log_fn):
     return None
 
 
+def _post_stop_probe(handle, log):
+    """v0.4.10: after stopping OUR server, verify the port actually
+    went quiet. If something still answers there, name it — a stop
+    must never imply silence while another server (an orphan, or one
+    started by hand in a terminal) is listening on the same port.
+    That gap hid a live server during the 2026-12-06 live session."""
+    ok, _msg = _probe(handle.port)
+    if ok:
+        log(f"NOTE: port {handle.port} is still answering after our "
+            "server stopped — another server we did not start is "
+            "listening there (an orphaned llama-server? stop it "
+            "manually, e.g. 'pkill -f llama-server').")
+
+
 def stop_server(handle, log_fn=None, timeout_s=10):
     """Stop a server WE started. External servers are refused loudly.
     Returns True if the process is gone (or was never ours)."""
@@ -178,6 +193,9 @@ def stop_server(handle, log_fn=None, timeout_s=10):
         return False
     proc = handle.proc
     if proc is None or proc.poll() is not None:
+        # v0.4.10: our process is already gone, but if the port still
+        # answers, a foreign/orphaned server owns it — say so
+        _post_stop_probe(handle, log)
         return True
     try:
         os.killpg(proc.pid, signal.SIGTERM)
@@ -190,6 +208,7 @@ def stop_server(handle, log_fn=None, timeout_s=10):
         proc.wait(timeout=timeout_s)
         log(f"server on port {handle.port} stopped "
             f"(exit {proc.returncode}).")
+        _post_stop_probe(handle, log)
         return True
     except subprocess.TimeoutExpired:
         try:
@@ -204,4 +223,5 @@ def stop_server(handle, log_fn=None, timeout_s=10):
             return False
         log(f"server on port {handle.port} killed after refusing "
             f"SIGTERM within {timeout_s}s.")
+        _post_stop_probe(handle, log)
         return True

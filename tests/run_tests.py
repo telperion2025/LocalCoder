@@ -434,6 +434,7 @@ def main():
     test_cycle5(cfg)
     test_server(cfg)
     test_v049_fixes(cfg)
+    test_v0410_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -1542,6 +1543,101 @@ def test_v049_fixes(cfg):
     # 6. export coverage: list_models is part of the public API
     check("v049:list-models-exported", hasattr(h, "list_models"),
           "localcoder.list_models missing")
+
+
+def test_v0410_fixes(cfg):
+    """v0.4.10: stop honesty — after stopping OUR server the port must
+    actually go quiet; an orphan or foreign listener on the same port
+    is named, never silent. Plus quit escalation, localhost endpoint
+    sync, and the Check-server port hint (2026-12-06 live session)."""
+    print("v0.4.10 stop honesty")
+    from localcoder.server import ServerHandle, start_server, stop_server
+    base_port = 18110
+
+    def scfg(port, mode_bin, **over):
+        c = dict(cfg)
+        c.update(server_binary=mode_bin, server_model_path=cfg["_gguf"],
+                 server_port=port, server_start_timeout_s=8,
+                 server_cpu_only=True, server_ctx=4096)
+        c.update(over)
+        return c
+
+    with tempfile.TemporaryDirectory(prefix="lcsv-") as td:
+        gguf = os.path.join(td, "model.Q5_K_M.gguf")
+        with open(gguf, "wb") as f:
+            f.write(b"GGUF magic")
+        cfg["_gguf"] = gguf
+
+        # 1. clean stop on a quiet port: named stop, no orphan NOTE
+        port = base_port
+        binp = os.path.join(td, f"fake{port}")
+        _fake_server_bin(binp, "healthy", port)
+        logs = []
+        hnd = start_server(scfg(port, binp), logs.append)
+        check("v0410:healthy-start",
+              hnd is not None and hnd.alive(),
+              "; ".join(logs)[-100:])
+        stop_server(hnd, log_fn=logs.append)
+        check("v0410:quiet-stop-no-orphan-note",
+              not any("still answering" in l for l in logs),
+              "; ".join(logs)[-120:])
+        check("v0410:stopped-line-named",
+              any("stopped (exit" in l for l in logs),
+              "; ".join(logs)[-120:])
+
+        # 2. dead proc + a foreign listener on the port: named, and
+        # the foreign server is NOT killed
+        port = base_port + 1
+        binp = os.path.join(td, f"fake{port}")
+        _fake_server_bin(binp, "healthy", port)
+        ext = subprocess.Popen([binp, "--port", str(port)])
+        time.sleep(1.5)
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        logs = []
+        ok = stop_server(ServerHandle(dead, port), log_fn=logs.append)
+        check("v0410:orphan-on-port-named",
+              ok and any("still answering" in l
+                         and "pkill -f llama-server" in l
+                         for l in logs),
+              "; ".join(logs)[-140:])
+        check("v0410:foreign-listener-untouched",
+              ext.poll() is None, "the foreign listener was killed")
+        ext.terminate()
+        ext.wait()
+
+        # 3. external adoption log now points at Check server
+        port = base_port + 2
+        binp = os.path.join(td, f"fake{port}")
+        _fake_server_bin(binp, "healthy", port)
+        ext = subprocess.Popen([binp, "--port", str(port)])
+        time.sleep(1.5)
+        logs = []
+        hnd = start_server(scfg(port, binp), logs.append)
+        check("v0410:external-adoption-check-hint",
+              hnd is not None and hnd.external
+              and any("Check server" in l for l in logs),
+              "; ".join(logs)[-120:])
+        ext.terminate()
+        ext.wait()
+
+    # 4. static audit: quit escalation, port hint, localhost sync,
+    # post-stop probe wired into every stop path
+    gsrc = open(os.path.join(ROOT, "localcoder", "gui.py")).read()
+    check("v0410:gui-quit-escalation",
+          "refused to" in gsrc and "die on quit" in gsrc
+          and "file=sys.stderr" in gsrc,
+          "quit-path stderr escalation missing")
+    check("v0410:gui-check-port-hint",
+          "listens on another port" in gsrc, "check hint missing")
+    check("v0410:gui-localhost-sync",
+          '"http://localhost"' in gsrc,
+          "localhost endpoint sync missing")
+    ssrc = open(os.path.join(ROOT, "localcoder", "server.py")).read()
+    check("v0410:server-post-stop-probe",
+          "def _post_stop_probe" in ssrc
+          and ssrc.count("_post_stop_probe(handle, log)") == 4,
+          "post-stop probe not wired into every stop path")
 
 
 if __name__ == "__main__":

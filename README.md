@@ -80,7 +80,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 177-check regression battery: channel fixtures (clean, honest-fail,
+A 187-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -145,7 +145,7 @@ localcoder/
   library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
-tests/run_tests.py         177-check regression battery (headless)
+tests/run_tests.py         187-check regression battery (headless)
 ```
 
 The package `__init__` re-exports the headless API and deliberately does
@@ -155,7 +155,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.9 (model auto-set).
+its own project home. Version: v0.4.10 (stop honesty).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -307,3 +307,25 @@ v0.4.9 (model auto-set):
   v0.4.9 fixtures were mutation-tested (refusal wording, sync call
   sites, garbage-response guard), and the garbage fixture now
   converts a crash into a named FAIL.
+
+v0.4.10 (stop honesty):
+- server.stop_server now re-probes the port after every stop path
+  (clean SIGTERM, escalated SIGKILL, already-dead process): if
+  something still answers there, it is named in the log — "another
+  server we did not start is listening there" with the
+  pkill -f llama-server remedy. The 2026-12-06 live session showed a
+  port silently served by a process the harness did not own.
+- Quit escalation: if a harness-owned llama-server refuses to die on
+  window close, the warning goes to the launching terminal's stderr —
+  the GUI log dies with the window, the silence must not.
+- Endpoint port sync after Start server now honors http://localhost
+  spellings, not only 127.0.0.1.
+- Check server names the port-mismatch possibility when the endpoint
+  is unreachable (hint: set Endpoint to the port the server actually
+  listens on).
+- External-server adoption (a server already answering on the
+  configured port) now points at Check server to sync the model name.
+- Battery: 187 checks; the v0.4.10 fixtures were mutation-tested
+  (dead-path probe, localhost sync, check hint — each revert produced
+  a named FAIL).
+

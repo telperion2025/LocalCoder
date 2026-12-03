@@ -238,7 +238,11 @@ class HarnessUI:
                     # keep the Endpoint field in sync for localhost
                     # workflows (never touch a remote endpoint)
                     cur = self.var_endpoint.get()
-                    if cur.startswith("http://127.0.0.1"):
+                    # v0.4.10: localhost spellings sync too — a
+                    # http://localhost endpoint silently missed the
+                    # port rewrite in the 2026-12-06 live session
+                    if cur.startswith(("http://127.0.0.1",
+                                       "http://localhost")):
                         self.var_endpoint.set(
                             f"http://127.0.0.1:{handle.port}/v1")
                     # v0.4.9: a freshly started server is the authority
@@ -273,7 +277,14 @@ class HarnessUI:
     def _on_close(self):
         # stop only a server WE started; external servers stay
         if self.server_handle is not None and not self.server_handle.external:
-            stop_server(self.server_handle, timeout_s=10)
+            ok = stop_server(self.server_handle, timeout_s=10)
+            if not ok:
+                # the window is about to die, so the GUI log cannot
+                # carry this — it goes to the terminal LocalCoder was
+                # launched from. Never a silent failure.
+                print("WARNING: LocalCoder's llama-server refused to "
+                      "die on quit — stop it manually "
+                      "(pkill -f llama-server).", file=sys.stderr)
         self.root.destroy()
 
     # -- event handlers ---------------------------------------------------
@@ -368,6 +379,14 @@ class HarnessUI:
         cfg["model"] = self.var_model.get().strip()
         ok, msg = check_identity(cfg)
         self.log_line(msg)
+        # v0.4.10: an unreachable endpoint is usually a port mismatch
+        # (the server moved to another port); name that possibility
+        # instead of leaving the user to guess
+        if not ok and "cannot reach" in msg:
+            self.log_line(
+                "hint: if the server listens on another port, set "
+                "Endpoint to match, e.g. http://127.0.0.1:8090/v1 "
+                "(Start server syncs this field automatically).")
 
     def on_import(self):
         paths = filedialog.askopenfilenames(title="Import documents", filetypes=[
