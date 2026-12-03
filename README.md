@@ -1,1 +1,309 @@
-PLACEHOLDER_README
+# LocalCoder
+
+A tkinter round-loop coding harness for small local LLMs (llama-server /
+OpenAI-compatible endpoints). Plain mode and an OpenCode-inspired agent
+mode with tool use and a three-tier network policy.
+
+Design doctrine: no silent failures. Every channel is bounded by a
+watchdog; every failure is named; every verdict is audited.
+
+## Quick start
+
+```bash
+llama-server -m /path/to/model.gguf -c 16384 --port 8080 --host 127.0.0.1
+python3 harness.py
+```
+
+- Pick the GGUF with Browse and press "Start server" (or point the
+  Endpoint at an already-running llama-server). The model name is
+  auto-set from the server's `GET /v1/models` — there is no Model
+  field to keep in sync.
+- Click "Check server" (identity guard refuses wrong resident models).
+- Paste a brief and Run. The model iterates against three verification
+  channels until clean or the round cap:
+
+  1. **Lint** — must compile. No verdict without it.
+  2. **Self-test** — the program's `--self-test` must print real
+     `PASS <name>` / `FAIL <name>: reason` lines plus a computed
+     `PASS=<n> | FAIL=<m>` summary. Bounded by a hard watchdog; crashes
+     are fed back with tracebacks; hangs are killed and named; rigged
+     verdict lines (a PASS line with a FAIL buried inside, or a summary
+     that does not match the observed lines) are caught and named.
+  3. **Human audit** — a clean verdict is a certificate, not proof:
+     the final artifact is read for domesticated or vacuous tests.
+
+## Agent mode (v0.2)
+
+Tick "Agent (tools)" to give the model a tool loop, OpenCode-style:
+
+- **Tools**: `list_files`, `read_file`, `write_file`, `edit_file`,
+  `run_command` (shell, watchdog-bounded, output truncated, whole
+  process group killed on timeout so backgrounded children cannot
+  outlive the watchdog), plus `fetch_url` when the network policy
+  allows it.
+- **Private workspace**: every run gets `<run-dir>/ws/`; tool paths are
+  confined to that subtree (symlink-checked). The program under test
+  must end up at `ws/program.py`; the same lint/self-test channels then
+  judge it. The workspace persists across rounds within a run, so
+  feedback rounds can read and incrementally edit the prior draft.
+- **Bounds**: per-command timeout (`agent_tool_timeout_s`), a per-round
+  tool-call budget (`agent_max_tool_calls` — post-budget tool calls are
+  refused, not executed), and a per-round wall clock
+  (`agent_phase_timeout_s`). Every limit violation is a named log line,
+  never a hang.
+
+## Network policy (v0.3)
+
+Selected in the GUI; every mode states its rules in the system prompt:
+
+- **offline** (default): no network of any kind. `run_command` blocks
+  network commands via a word denylist (curl, wget, ssh, pip install,
+  git clone, …); `fetch_url` is not even offered to the model, and a
+  hallucinated call to it is refused. Honest limitation: the denylist
+  is a word list, not an OS-level sandbox — a determined script can
+  route around it. True isolation needs sandbox-exec/containers.
+- **fetch**: network only through the audited `fetch_url` tool — GET
+  only, no request bodies or headers, so nothing leaves the machine but
+  the URL itself; responses are clipped; every call is a transcript
+  line. `run_command` stays denylisted. An optional comma-separated
+  domain allowlist (subdomains included) is enforced before any socket
+  opens.
+- **open**: no restrictions; every outbound touch is on the transcript.
+
+Privacy stance: imported documents and briefs never leave the machine.
+fetch_url carries a URL outbound and nothing else — no document
+material is ever sent to the network.
+
+## Tests
+
+```bash
+python3 tests/run_tests.py
+```
+
+A 177-check regression battery: channel fixtures (clean, honest-fail,
+rigged, summary-mismatch, crash, hang, literal placeholders), tool
+confinement and budget refusal, scripted end-to-end agent runs, and
+the network policy (denylist naming, allowlist semantics, offline
+tool-offering, fetch clipping). Headless: no server or display needed.
+
+## Configuration
+
+`~/.localcoder.json` (created on first save; the legacy
+`~/.vibe-code-harness.json` is still read):
+
+| field | default | meaning |
+|---|---|---|
+| endpoint | http://127.0.0.1:8080/v1 | llama-server / any OpenAI-compatible |
+| model | ministral-3b | auto-set from /v1/models (Start server / Check server) |
+| api_key | local | sent as Bearer if set |
+| python_bin | (running interpreter) | interpreter used for lint/self-test |
+| temperature | 0.2 | run temperature |
+| round_cap | 8 | max feedback rounds |
+| chat_timeout_s | 1200 | per-generation bound |
+| self_test_timeout_s | 120 | self-test watchdog |
+| max_tokens | 4096 | generation ceiling |
+| agent_mode | false | tool loop on/off |
+| agent_max_tool_calls | 12 | tool-call budget per round |
+| agent_tool_timeout_s | 30 | per run_command/fetch bound |
+| agent_phase_timeout_s | 900 | wall clock for a round's tool phase |
+| network_mode | offline | offline / fetch / open |
+| fetch_allowlist | (empty) | domains for fetch mode; empty = allow all |
+
+## Docs
+
+The GUI's "Import document" button imports .txt/.md/.json/.htm/.html/
+.csv/.py/.pdf files into the prompt (with token budgets per file),
+plain code files by full text.
+
+## Library retrieval (v0.4)
+
+Point the GUI's Library field at a folder of DRM-free coding books,
+old technical specifications, and retro-coding examples, then click
+Build index. Formats: .txt .md .py .csv .json .htm .html .epub
+(natively, as zip+xhtml) and .pdf (needs `pip install pypdf`).
+Everything indexes locally into an SQLite FTS5 database
+(`~/.localcoder-library.db`) — keyword search, bm25-ranked, provenance
+(book, chunk, offset) on every passage.
+
+In agent mode the model gets a `search_library` tool: audited like
+every other tool, budget-counted, offline-safe (retrieval is local).
+The system prompt tells it to consult the library before guessing at
+an API, protocol or hardware detail, and to name the source book in a
+comment when a passage shapes the program.
+
+## Layout
+
+```
+harness.py                 launcher (python3 harness.py starts the GUI)
+localcoder/
+  config.py                identity, defaults, config persistence
+  docs.py                  document import (txt/md/json/htm/csv/py/pdf)
+  transport.py             HTTP transport to the model server
+  tools.py                 agent tools: bounded, workspace-confined
+  prompts.py               the contract, agent addendum, network clause
+  channels.py              lint + self-test channels, bounded subprocess
+  library.py               local FTS5 library index + search
+  runner.py                HarnessRun: rounds, agent phase, pipeline
+  gui.py                   tkinter interface (only imported by the launcher)
+tests/run_tests.py         177-check regression battery (headless)
+```
+
+The package `__init__` re-exports the headless API and deliberately does
+not import tkinter, so tests and scripting run on machines with no
+display. The GUI is imported only by the launcher.
+
+## Provenance
+
+Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
+its own project home. Version: v0.4.9 (model auto-set).
+
+v0.4.1 (2026-12-03 review fixes):
+- search_library quotes every query token as an FTS5 phrase, so natural
+  punctuation (commas, apostrophes, slashes, @, ?) can never produce raw
+  fts5 syntax errors; a query is a bag of keywords, never query syntax.
+- ~/.localcoder.json containing valid JSON that is not an object (a
+  list, string or number) falls back to defaults (and then the legacy
+  config) instead of crashing the GUI at startup.
+- fetch_url re-checks the domain allowlist at every redirect hop; an
+  allowlisted page that redirects outside the allowlist is refused
+  loudly (blank allowlist still allows all hops, as documented).
+
+v0.4.2 (fixes 4-8 of the same review):
+- read_file clamps negative offset/limit to 0 and names an empty
+  window honestly (limit 0 vs offset beyond end of file); no more
+  negative line numbers or silently dropped last lines.
+- run_command clamps negative timeout_s to >= 1s (no more
+  "TIMED OUT after -5s").
+- Document import clamps negative char budgets to 0 (a negative
+  budget once kept everything except the last N chars, mislabeled).
+- channels._run drains output with reader threads using read1, so a
+  background child holding the stdout pipe can no longer turn a
+  finished program into a false "SELF-TEST TIMED OUT". A timeout now
+  genuinely means the main program did not terminate.
+- extract_code_block accepts the fences small models actually write:
+  any-case language tags (```PYTHON), code on the fence line
+  (```python x = 1), and 3+-backtick fences.
+
+v0.4.3 (second full review):
+- Malformed agent tool calls (dict arguments, missing function name,
+  missing call id, non-object arguments) are named ERRORs the model
+  can react to; they no longer kill the run as HARNESS ERROR.
+- Runs are refused loudly on round_cap < 1 or an unknown network_mode.
+- Same-second runs never share a run directory.
+- list_files names its 400-file clipping; build_index reports a bad
+  index-db path as a skip instead of raising; index_ok verifies the
+  FTS schema, not just table existence.
+- The self-test channel treats a nonzero exit code after verdict
+  lines as a fail: the program's exit status is a verdict too.
+- transport.chat normalizes a missing/None usage block.
+
+v0.4.4 (third full review):
+- The run_command denylist also scans a quote-stripped copy of the
+  command, so cu''rl / cu$'rl can no longer reassemble into curl
+  after the shell parses it; git push, npx, yarn and apt install are
+  blocked too.
+- Build index is refused (loudly) while a run is in progress —
+  dropping the FTS table mid-run yanks the library out from under
+  the agent.
+- The GUI names a failed config save instead of ignoring it.
+
+v0.4.5 (fourth full review):
+- CRITICAL: gui.py never imported save_config, so every Run / Check
+  server / Build index click raised NameError inside the tkinter
+  callback — tkinter swallows callback exceptions to stderr, which
+  made the Run button silently do nothing. The battery now statically
+  checks gui.py import coverage (no tkinter in the test sandbox).
+- A model that keeps calling tools after the budget is exhausted no
+  longer spams an ever-growing transcript until the wall-clock
+  deadline (55,000+ chat calls observed in a 6s probe): three
+  consecutive post-budget refusals abort the phase with a named error.
+- A tool call missing its id after budget exhaustion, non-dict
+  tool-call items, and a tool_calls container that is a string or
+  dict (hostile/buggy server) are all named errors; none crash the
+  run as HARNESS ERROR anymore.
+- An empty ```python block is treated as no code (re-round) instead
+  of a whitespace artifact that lints clean.
+- STOP is honored between generation and verification: a stop
+  during generation can no longer finish the round and declare RUN
+  CLEAN.
+- transport.chat coerces non-string content (dict/list/null from a
+  buggy server) to "" instead of leaking it into the runner.
+- build_index chunks each book once (was twice per book, pure CPU
+  waste) and no longer double-executes the FTS drop.
+- build_messages prints "(none recorded)" instead of a dangling
+  PREVIOUS ERRORS header when the errors list is empty.
+
+v0.4.6 (fifth full review):
+- Stale-artifact guard: in agent mode a model that "fixed" the code
+  without ever editing program.py used to be silently re-verified
+  byte-identical for every remaining round. The run now names it in
+  the log AND in the next round's PREVIOUS ERRORS.
+- transport.chat normalizes the whole usage block (a list/str usage,
+  or string/bool/float token counts, used to crash the runner's
+  token-threshold comparisons).
+- Channel output is bounded: the self-test/run_command drain keeps a
+  2MB tail (verdict lines and the summary print last) and names the
+  clip, instead of accumulating unbounded output in RAM.
+- The library index builds in WAL mode: search_library no longer hits
+  "database is locked" for the duration of a long rebuild.
+- The GUI warns when Run starts while an index build is in progress
+  (the reverse of the v0.4.4 race guard); re-importing a document
+  replaces the old copy instead of doubling the context block; the
+  docs button says "Clear docs" so it cannot be mistaken for clearing
+  the brief.
+- harness.py names a missing tkinter plainly instead of a raw
+  ImportError traceback.
+- save_config catches non-serializable values (returns False; the GUI
+  names it) instead of crashing the callback.
+- The "crashed" verdict message now also names decorated verdict
+  lines (ANSI color codes) as a possible cause.
+
+v0.4.7 (sixth full review):
+- Agent tool calls run under a watchdog: read_file on a FIFO (or a
+  hung filesystem) used to block the run thread forever — past every
+  deadline and immune to STOP. A still-hung tool now aborts the phase
+  with a named error (agent_tool_hang_cap_s overrides the bound for
+  tests).
+- Same-second run directories no longer race: the exists()-then-
+  makedirs check let two starting runs share a directory (briefs and
+  artifacts mixed silently); the claim is now an atomic O_EXCL .owner
+  marker. Verified with 8 concurrent same-stamp runs.
+- Index rebuilds are transparent: the build fills chunks_new and swaps
+  atomically, so concurrent search_library calls never see a missing
+  table (previously "no such table: chunks" mid-rebuild).
+- The battery was mutation-tested: every guard fixture was temporarily
+  reverted and confirmed to fail the battery; the usage-normalization
+  fixture now converts a crashing mutation into a named FAIL instead
+  of a battery traceback.
+
+v0.4.8 (server management):
+- New Server row: LocalCoder starts llama-server itself — model path
+  (+ Browse), port, and a CPU-only tick that passes --n-gpu-layers 0
+  (default ON, so a GPU-less start never silently grabs layers).
+  Startup runs in a background thread (the GUI never freezes during
+  a CPU load) with a bounded health wait; a server that dies during
+  startup is named with its last output lines.
+- A server already answering on the port is detected, used, and
+  never touched: LocalCoder only stops processes it started itself.
+  Closing the window stops a server the harness started.
+- Endpoint field auto-syncs to the started port in localhost
+  workflows (remote endpoints are never rewritten).
+- Headless API: localcoder.server.start_server / stop_server, all
+  failures named, nothing raises; battery covers healthy start,
+  CPU/GPU flag, ctx passing, startup death, health-timeout kill,
+  missing binary/model, bad port, and external-server immunity.
+
+v0.4.9 (model auto-set):
+- The Model field is gone from the toolbar: the model name is a fact
+  about the server, not a setting. A read-only "Model (auto)" label
+  shows the current value, and transport.list_models (new, shared
+  by the identity guard) reads the resident names off the endpoint.
+- The name auto-syncs after a successful "Start server" and on
+  "Check server": exactly one resident model sets it (and the change
+  is logged); zero or several models is a named refusal, never a
+  silent skip; an unreachable endpoint is named too.
+- The identity guard's refusal message now points at the auto-set
+  flow instead of the deleted field. Battery: 177 checks; the
+  v0.4.9 fixtures were mutation-tested (refusal wording, sync call
+  sites, garbage-response guard), and the garbage fixture now
+  converts a crash into a named FAIL.
