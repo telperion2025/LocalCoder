@@ -4,6 +4,7 @@ nothing raises, nothing hangs, nothing leaves the workspace."""
 import os
 import shutil
 import subprocess
+import tempfile
 import urllib.parse
 import urllib.request
 
@@ -192,8 +193,22 @@ def _run_sandboxed(ws, cfg, command, timeout):
         return None
     profile = _sandbox_profile(os.path.abspath(ws),
                                cfg.get("network_mode", "offline"))
-    return _run([binary, "-p", profile, "/bin/bash", "-c", command],
-                timeout, cwd=ws)
+    # v0.4.17: -p (profile as an argv string) is rejected by macOS 26's
+    # sandbox-exec ("string-set!: argument 3 must be: character",
+    # CI run on 6d86296). The file-based -f form is the standard route
+    # (Homebrew et al) and avoids argv parsing entirely.
+    pf = tempfile.NamedTemporaryFile("w", suffix=".sbpl",
+                                     delete=False)
+    try:
+        pf.write(profile)
+        pf.close()
+        return _run([binary, "-f", pf.name, "/bin/bash", "-c", command],
+                    timeout, cwd=ws)
+    finally:
+        try:
+            os.unlink(pf.name)
+        except OSError:
+            pass
 
 
 def tool_execute(*, ws, cfg, name, args):

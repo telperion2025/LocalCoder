@@ -80,7 +80,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 249-check regression battery: channel fixtures (clean, honest-fail,
+A 254-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -155,7 +155,7 @@ localcoder/
   library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
-tests/run_tests.py         249-check regression battery (headless)
+tests/run_tests.py         254-check regression battery (headless)
 .github/workflows/tests.yml CI: the battery on ubuntu + macOS runners
 ```
 
@@ -166,7 +166,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.16 (loopback proxy bypass + battery crash guards).
+its own project home. Version: v0.4.17 (seatbelt profile by file + subprocess-probe isolation).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -436,6 +436,31 @@ v0.4.14 (Settings dialog + menubar):
   logs the clamp and still dies with the named phase-timeout message;
   each guard was mutation-tested (registry minus one key, handler
   rename, clamp-line removal — each a named FAIL).
+
+v0.4.17 (seatbelt profile by file + subprocess-probe isolation):
+- The v0.4.16 macOS leg finished (no crash — the guards held) with
+  13 named FAILs, exposing two independent macOS-26 findings:
+- REAL SEATBELT BUG: macOS 26's sandbox-exec rejects profiles passed
+  as an argv string ("sandbox-exec: string-set!: argument 3 must
+  be: character"). The profile now goes by file (-f, the standard
+  route; unlinked after the run). And the escape check used to pass
+  VACUOUSLY — a broken sandbox also produced "not exit=0"; it now
+  requires the write denial to come from a sandbox that actually
+  ran (no sandbox-exec error in the output).
+- THE 18xxx MYSTERY (open): on the macos-26 arm64 runner, subprocess
+  fake servers HELD their ports (a later bind died on EADDRINUSE)
+  yet every urllib probe to 127.0.0.1:18xxx was Connection refused —
+  while the in-process fixture server on an ephemeral port was
+  reachable and passed. v0.4.17 adds the isolation checks
+  (v0417:probe-reaches-subprocess-ephemeral / -18xxx) that run bare,
+  without the start_server machinery, plus a raw-TCP probe result
+  in every "not healthy" log — the next CI run names the lying layer.
+- start_server failure logs now carry "Raw probe: raw TCP connect
+  OK/<error>" alongside the urllib first error.
+- Battery: 254 checks. Mutation-tested: reverting -f to -p fails
+  both profile-file checks by name (the first attempt crashed the
+  fixture's log parsing — the check is now crash-proof too; the
+  doctrine applies to fixtures, not just the harness).
 
 v0.4.16 (loopback proxy bypass + battery crash guards):
 - Root cause of the first macOS CI failure (run 47198919628): the

@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -175,8 +176,17 @@ def start_server(cfg, log_fn):
         time.sleep(1)
     # bounded wait exceeded: kill what we started, name it
     stop_server(ServerHandle(proc, port), log_fn=log)
+    # v0.4.17: urllib said refused while the port was provably held
+    # (macos-26 arm64 CI) — a raw TCP connect distinguishes a urllib
+    # problem from a kernel-level one. Never silent; always named.
+    try:
+        with socket.create_connection(("127.0.0.1", port), 1):
+            raw = "raw TCP connect OK"
+    except OSError as exc:
+        raw = f"raw TCP connect: {exc}"
     log(f"SERVER NOT STARTED: not healthy after {timeout}s — killed. "
         f"First probe error: {first_err or '(probe never ran)'}. "
+        f"Raw probe: {raw}. "
         f"Last output:\n{box.get('buf', '').strip()[-1500:] or '(none)'}")
     return None
 

@@ -441,6 +441,7 @@ def main():
     test_v0414_fixes(cfg)
     test_v0415_fixes(cfg)
     test_v0416_fixes(cfg)
+    test_v0417_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -1373,7 +1374,7 @@ def test_server(cfg):
         logs = []
         hnd = start_server(scfg(port, binp), logs.append)
         check("srv:healthy-start", hnd is not None and hnd.alive(),
-              "; ".join(logs)[-100:])
+              "; ".join(logs)[-400:])
         # v0.4.16: start failure used to crash the battery with
         # AttributeError (CI run 47198919628, macos-26 arm64: proxy-
         # poisoned probe -> start returned None -> 190 checks died in
@@ -1599,7 +1600,7 @@ def test_v0410_fixes(cfg):
         hnd = start_server(scfg(port, binp), logs.append)
         check("v0410:healthy-start",
               hnd is not None and hnd.alive(),
-              "; ".join(logs)[-100:])
+              "; ".join(logs)[-400:])
         if hnd is None:  # v0.4.16: named FAIL, not a crash
             for _n in ("v0410:quiet-stop-no-orphan-note",
                        "v0410:stopped-line-named"):
@@ -2110,7 +2111,15 @@ def test_v0415_fixes(cfg):
         f.write("#!/usr/bin/env python3\n"
                 "import os\n"
                 "import sys\n"
-                f"open({shim + '.log'!r}, 'w').write(repr(sys.argv[1:]))\n"
+                "log = repr(sys.argv[1:])\n"
+                # v0.4.17: the profile arrives as a FILE path; dump its
+                # content now — _run_sandboxed unlinks it after the run
+                "try:\n"
+                "    log += chr(10) + '===PROFILE===' + chr(10) "
+                "+ open(sys.argv[2]).read()\n"
+                "except OSError:\n"
+                "    log += chr(10) + '===PROFILE=== (unreadable)'\n"
+                f"open({shim + '.log'!r}, 'w').write(log)\n"
                 "os.execv('/bin/bash', sys.argv[3:])\n")
     os.chmod(shim, 0o755)
     import shutil as _shutil
@@ -2120,11 +2129,20 @@ def test_v0415_fixes(cfg):
                            name="run_command", args={"command": "echo hi"})
         check("v0415:sandboxed-command-runs",
               "exit=0" in r and "hi" in r, r[:120])
-        argv = eval(open(shim + ".log").read())
-        check("v0415:profile-passed-as-argv",
-              argv[0] == "-p" and argv[1] == off
-              and argv[2] == "/bin/bash" and argv[3] == "-c"
-              and argv[4] == "echo hi", repr(argv)[:160])
+        # crash-proof (mutation testing crashed this very check on
+        # an unparsable log): a regression is a named FAIL, never a
+        # traceback out of the battery
+        try:
+            log = open(shim + ".log").read()
+            argv_s, sep, profile_s = log.partition("\n===PROFILE===\n")
+            argv = eval(argv_s)
+            good = (sep and argv[0] == "-f"
+                    and argv[2] == "/bin/bash" and argv[3] == "-c"
+                    and argv[4] == "echo hi" and profile_s == off)
+        except Exception as exc:              # noqa: BLE001
+            good, log = False, f"unparsable shim log: {exc!r}"
+        # v0.4.17: profile goes by FILE (-f), not by argv string (-p)
+        check("v0415:profile-passed-as-file", good, log[:200])
     finally:
         h.tools._find_sandbox_exec = old_find
 
@@ -2149,8 +2167,11 @@ def test_v0415_fixes(cfg):
             ws=ws, cfg=dict(cfg, agent_sandbox=True),
             name="run_command",
             args={"command": "touch /tmp/lc-sandbox-escape-test"})
+        # v0.4.17: this check used to pass vacuously — a sandbox-exec
+        # error also produced "not exit=0". A broken sandbox must FAIL.
         check("v0415:live-sandbox-blocks-escape",
-              "exit=0" not in r, r[:200])
+              "exit=0" not in r and "sandbox-exec" not in r,
+              r[:200])
         if "lc-sandbox-escape-test" not in os.listdir("/tmp"):
             pass  # good; nothing to clean
         else:
@@ -2280,7 +2301,84 @@ def test_v0416_fixes(cfg):
         g["FAILURES"][:] = pre[2]
 
     # -- 5. version pin (newest fixture owns the exact pin) --------
-    check("v0416:version-bumped", h.APP_VERSION == "0.4.16",
+    # exact pin moved to the v0.4.17 fixture
+    check("v0416:version-at-least-0416",
+          tuple(int(x) for x in h.APP_VERSION.split(".")) >= (0, 4, 16),
+          h.APP_VERSION)
+
+
+
+def test_v0417_fixes(cfg):
+    """v0.4.17: two macOS-26 CI mysteries need named isolation.
+
+    On the macos-26 arm64 runner (CI run for 6d86296), subprocess
+    fake servers HELD their ports (a later bind died on EADDRINUSE)
+    yet every urllib probe to 127.0.0.1:18xxx was refused — while the
+    in-process v0416 fixture server on an ephemeral port was
+    reachable and passed. This fixture isolates exactly that: can
+    _probe reach a SUBPROCESS-served loopback server, on a free port
+    and on the fixed 18xx ports? Plus the seatbelt -f fix and the
+    raw-TCP probe detail in start_server's failure log."""
+    print("v0.4.17 subprocess-probe isolation + seatbelt -f")
+    import localcoder.server as S
+
+    def _free_port():
+        s = __import__("socket").socket()
+        s.bind(("127.0.0.1", 0))
+        p = s.getsockname()[1]
+        s.close()
+        return p
+
+    def _probe_subprocess_on(port, name, tag):
+        td = tempfile.mkdtemp(prefix="lc17-")
+        binp = os.path.join(td, f"fake{port}")
+        _fake_server_bin(binp, "healthy", port)
+        proc = subprocess.Popen([binp, "--port", str(port)])
+        try:
+            deadline = time.time() + 8
+            ok = False
+            msg = "never probed"
+            while time.time() < deadline:
+                ok, msg = S._probe(port)
+                if ok:
+                    break
+                time.sleep(0.5)
+            check(name, ok,
+                  f"probe to subprocess server on {port}: {msg!r} "
+                  f"(port held by a subprocess yet urllib refused it "
+                  f"on the macOS-26 runner — raw TCP will say which "
+                  f"layer lies)")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            __import__("shutil").rmtree(td, ignore_errors=True)
+
+    # 1. subprocess server on a free (ephemeral) port
+    _probe_subprocess_on(_free_port(),
+                         "v0417:probe-reaches-subprocess-ephemeral", "eph")
+    # 2. subprocess server on the fixed port class the macOS failures
+    #    live in (occupied-port is a named FAIL, not a crash)
+    _probe_subprocess_on(18120,
+                         "v0417:probe-reaches-subprocess-18xxx", "18120")
+
+    # 3. raw-TCP probe detail is wired into the failure log
+    ssrc = open(os.path.join(ROOT, "localcoder", "server.py")).read()
+    check("v0417:raw-probe-in-failure-log",
+          "Raw probe:" in ssrc and "create_connection" in ssrc,
+          "the 'not healthy' log must name the raw TCP result too")
+
+    # 4. seatbelt profile goes by file, not by argv string
+    tsrc = open(os.path.join(ROOT, "localcoder", "tools.py")).read()
+    check("v0417:seatbelt-profile-by-file",
+          '"-f", pf.name' in tsrc and '"-p", profile' not in tsrc,
+          "macOS 26 sandbox-exec rejects -p profiles "
+          "(string-set! error)")
+
+    # 5. version pin (newest fixture owns the exact pin)
+    check("v0417:version-bumped", h.APP_VERSION == "0.4.17",
           h.APP_VERSION)
 
 
