@@ -1,6 +1,7 @@
 """The tkinter interface."""
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -13,6 +14,79 @@ from .library import build_index, index_ok
 from .runner import HarnessRun
 from .server import start_server, stop_server
 from .transport import check_identity, list_models
+
+# v0.4.14: every key of config.DEFAULT_CONFIG must appear here exactly
+# once — the battery enforces it, so no config key can ship without GUI
+# exposure. (section, key, label, kind) where kind is one of:
+#   "str" | "int" | "float" | "bool" | "choice:a,b,c"
+# "path:" prefixed kinds get a Browse… button next to the field.
+SETTINGS_FIELDS = [
+    ("Model server", "endpoint", "Endpoint",
+     "str", "llama-server / OpenAI-compatible base URL"),
+    ("Model server", "api_key", "API key",
+     "str", "sent as Bearer; 'local' is fine for llama-server"),
+    ("Model server", "model", "Model name",
+     "str", "normally auto-set from the server's /v1/models"),
+    ("Model server", "temperature", "Temperature",
+     "float", "generation temperature"),
+    ("Model server", "max_tokens", "Max tokens",
+     "int", "generation ceiling per round"),
+    ("Model server", "chat_timeout_s", "Chat timeout (s)",
+     "int", "per-generation bound; the agent phase may clamp it"),
+    ("Model server", "ctx_warning_tokens", "Context warning tokens",
+     "int", "log a warning once prompts pass this"),
+    ("Rounds", "round_cap", "Round cap",
+     "int", "max feedback rounds per run"),
+    ("Rounds", "self_test_timeout_s", "Self-test timeout (s)",
+     "int", "self-test watchdog bound"),
+    ("Rounds", "lint_timeout_s", "Lint timeout (s)",
+     "int", "compile-check watchdog bound"),
+    ("Rounds", "self_test_arg", "Self-test argument",
+     "str", "the argv guard the self-test hides behind"),
+    ("Rounds", "python_bin", "Python binary",
+     "path", "interpreter used for lint and self-test"),
+    ("Rounds", "doc_char_budget", "Doc char budget",
+     "int", "chars kept per imported document"),
+    ("Rounds", "runs_dir", "Runs directory",
+     "path", "where run directories are created"),
+    ("Agent mode", "agent_mode", "Agent mode",
+     "bool", "tool loop with a private workspace"),
+    ("Agent mode", "agent_max_tool_calls", "Max tool calls per round",
+     "int", "tool-call budget; later calls are refused"),
+    ("Agent mode", "agent_tool_timeout_s", "Tool timeout (s)",
+     "int", "per run_command / fetch_url bound"),
+    ("Agent mode", "agent_phase_timeout_s", "Agent phase timeout (s)",
+     "int", "wall clock for one round's whole tool phase"),
+    ("Network", "network_mode", "Network mode",
+     "choice:offline,fetch,open",
+     "offline: no network; fetch: fetch_url only; open: unrestricted"),
+    ("Network", "fetch_allowlist", "Fetch allowlist",
+     "str", "comma-separated domains; blank = allow all (fetch mode)"),
+    ("Library", "library_dir", "Library directory",
+     "path", "folder of books/specs/examples to index"),
+    ("Library", "library_db", "Library index DB",
+     "path", "SQLite FTS5 index file"),
+    ("Library", "library_top_k", "Passages per search",
+     "int", "results the search_library tool returns"),
+    ("llama-server", "server_binary", "Server binary",
+     "path", "llama-server, or an absolute path to it"),
+    ("llama-server", "server_model_path", "Server model (GGUF)",
+     "path", "the .gguf file the started server loads"),
+    ("llama-server", "server_port", "Server port",
+     "int", "port the started server listens on"),
+    ("llama-server", "server_cpu_only", "CPU only",
+     "bool", "pass --n-gpu-layers 0 (never silently grab layers)"),
+    ("llama-server", "server_start_timeout_s", "Server start timeout (s)",
+     "int", "bounded health wait at startup"),
+    ("llama-server", "server_ctx", "Server context size",
+     "int", "passed to the started server as --ctx-size"),
+    ("Context meter", "context_window", "Context window (tokens)",
+     "int", "assumed KV window; match an external server's --ctx-size"),
+    ("Context meter", "ctx_compress_fraction", "Compress fraction",
+     "float", "compress feedback once a prompt passes this fraction"),
+    ("Context meter", "ctx_keep_feedback", "Keep feedback items",
+     "int", "newest feedback items kept when compression fires"),
+]
 
 class HarnessUI:
     def __init__(self, root):
@@ -29,6 +103,7 @@ class HarnessUI:
         root.columnconfigure(0, weight=1)
         root.rowconfigure(2, weight=1)
 
+        self._build_menubar()
         self._build_toolbar()
         self._build_panes()
         self._build_statusbar()
@@ -157,6 +232,312 @@ class HarnessUI:
         self.var_server_status = tk.StringVar(value="server not managed")
         ttk.Label(bar, textvariable=self.var_server_status).grid(
             row=3, column=12, columnspan=2, sticky="w", padx=(6, 0))
+
+    # -- menubar (v0.4.14: macOS-standard pull-down menus) ---------------
+    def _build_menubar(self):
+        """Every toolbar button (and more) reachable from the standard
+        pull-down menus. Handlers are shared with the toolbar, so a
+        menu item and its button can never drift apart; guards live in
+        the handlers themselves."""
+        self.menubar = tk.Menu(self.root)
+        # The application menu: macOS reserves the first slot for it
+        # (tkinter's "apple" name); other platforms show a normal
+        # cascade titled LocalCoder. Either way: About, Settings, Quit.
+        app = tk.Menu(self.menubar, name="apple", tearoff=0)
+        app.add_command(label=f"About {APP_NAME}", command=self.on_about)
+        app.add_separator()
+        app.add_command(label="Settings…", command=self.on_settings,
+                        accelerator="Cmd-,")
+        app.add_separator()
+        app.add_command(label=f"Quit {APP_NAME}",
+                        command=self._on_close, accelerator="Cmd-Q")
+        self.menubar.add_cascade(label=APP_NAME, menu=app)
+
+        m_file = tk.Menu(self.menubar, tearoff=0)
+        m_file.add_command(label="New brief", command=self.on_new_brief,
+                           accelerator="Cmd-N")
+        m_file.add_command(label="Import document…",
+                           command=self.on_import, accelerator="Cmd-O")
+        m_file.add_command(label="Clear documents",
+                           command=self.on_clear_docs)
+        m_file.add_separator()
+        m_file.add_command(label="Open runs folder",
+                           command=self.on_open_runs)
+        self.menubar.add_cascade(label="File", menu=m_file)
+
+        m_edit = tk.Menu(self.menubar, tearoff=0)
+        m_edit.add_command(label="Cut", accelerator="Cmd-X",
+                           command=lambda: self._focus_edit("<<Cut>>"))
+        m_edit.add_command(label="Copy", accelerator="Cmd-C",
+                           command=lambda: self._focus_edit("<<Copy>>"))
+        m_edit.add_command(label="Paste", accelerator="Cmd-V",
+                           command=lambda: self._focus_edit("<<Paste>>"))
+        m_edit.add_separator()
+        m_edit.add_command(label="Clear log", command=self.on_clear_log)
+        self.menubar.add_cascade(label="Edit", menu=m_edit)
+
+        m_run = tk.Menu(self.menubar, tearoff=0)
+        m_run.add_command(label="Run", command=self.on_run,
+                          accelerator="Cmd-R")
+        m_run.add_command(label="Stop", command=self.on_stop,
+                          accelerator="Cmd-.")
+        m_run.add_separator()
+        m_run.add_command(label="Check server", command=self.on_check)
+        self.menubar.add_cascade(label="Run", menu=m_run)
+
+        m_server = tk.Menu(self.menubar, tearoff=0)
+        m_server.add_command(label="Start server",
+                             command=self.on_start_server)
+        m_server.add_command(label="Stop server",
+                             command=self.on_stop_server)
+        m_server.add_separator()
+        m_server.add_command(label="Pick GGUF model…",
+                             command=self.on_pick_model)
+        self.menubar.add_cascade(label="Server", menu=m_server)
+
+        m_lib = tk.Menu(self.menubar, tearoff=0)
+        m_lib.add_command(label="Choose library folder…",
+                          command=self.on_pick_library)
+        m_lib.add_command(label="Build index",
+                          command=self.on_build_index)
+        self.menubar.add_cascade(label="Library", menu=m_lib)
+
+        m_cfg = tk.Menu(self.menubar, tearoff=0)
+        m_cfg.add_command(label="Settings…", command=self.on_settings,
+                          accelerator="Cmd-,")
+        m_cfg.add_separator()
+        m_cfg.add_command(label="Reload config from disk",
+                          command=self.on_reload_config)
+        self.menubar.add_cascade(label="Config", menu=m_cfg)
+
+        m_help = tk.Menu(self.menubar, tearoff=0)
+        m_help.add_command(label=f"About {APP_NAME}",
+                           command=self.on_about)
+        m_help.add_command(label="README…", command=self.on_readme)
+        self.menubar.add_cascade(label="Help", menu=m_help)
+
+        self.root.config(menu=self.menubar)
+        # The accelerator strings above are cosmetic; the real key
+        # bindings live here. Cmd on macOS, Ctrl elsewhere.
+        mod = "Command" if sys.platform == "darwin" else "Control"
+        self.root.bind_all(f"<{mod}-r>", lambda e: self.on_run())
+        self.root.bind_all(f"<{mod}-o>", lambda e: self.on_import())
+        self.root.bind_all(f"<{mod}-n>", lambda e: self.on_new_brief())
+        self.root.bind_all(f"<{mod}-comma>",
+                           lambda e: self.on_settings())
+        self.root.bind_all(f"<{mod}-q>", lambda e: self._on_close())
+        self.root.bind_all(f"<{mod}-period>", lambda e: self.on_stop())
+
+    def _focus_edit(self, virtual_event):
+        """Edit-menu commands act on whichever widget has focus."""
+        w = self.root.focus_get()
+        if w is not None:
+            w.event_generate(virtual_event)
+
+    # -- Settings dialog (v0.4.14: the whole config, one dialog) ----------
+    def on_settings(self):
+        """One field per SETTINGS_FIELDS row, grouped by section. Bad
+        numbers are refused by name (the dialog stays open); OK
+        applies, saves, and refreshes the toolbar. Every key of
+        DEFAULT_CONFIG is here — the battery enforces the pairing."""
+        win = tk.Toplevel(self.root)
+        win.title("Settings")
+        win.transient(self.root)
+        body = ttk.Frame(win, padding=10)
+        body.grid(sticky="nsew")
+        body.columnconfigure(1, weight=1)
+        win.columnconfigure(0, weight=1)
+        rowconfigure = 0
+        vars = {}
+        last_section = None
+        for section, key, label, kind, help in SETTINGS_FIELDS:
+            if section != last_section:
+                ttk.Label(body, text=section,
+                          font=("", 11, "bold")).grid(
+                    row=rowconfigure, column=0, columnspan=3,
+                    sticky="w", pady=(8, 1))
+                rowconfigure += 1
+                last_section = section
+            ttk.Label(body, text=label + ":").grid(
+                row=rowconfigure, column=0, sticky="w", padx=(0, 6))
+            cur = self.cfg.get(key, "")
+            if kind == "bool":
+                v = tk.BooleanVar(value=bool(cur))
+                ttk.Checkbutton(body, variable=v).grid(
+                    row=rowconfigure, column=1, sticky="w")
+            elif kind.startswith("choice:"):
+                v = tk.StringVar(value=str(cur))
+                ttk.Combobox(body, textvariable=v, state="readonly",
+                             values=tuple(kind.split(":", 1)[1].split(","))
+                             ).grid(row=rowconfigure, column=1,
+                                    sticky="w")
+            else:
+                v = tk.StringVar(value=str(cur))
+                ttk.Entry(body, textvariable=v, width=52).grid(
+                    row=rowconfigure, column=1, sticky="ew")
+                if kind == "path":
+                    ttk.Button(body, text="Browse…",
+                               command=lambda k=key, vv=v:
+                               self._browse_path(k, vv)).grid(
+                        row=rowconfigure, column=2, padx=(4, 0))
+            ttk.Label(body, text=help,
+                      foreground="#666").grid(
+                row=rowconfigure + 1, column=1, columnspan=2,
+                sticky="w", pady=(0, 2))
+            rowconfigure += 2
+            vars[key] = v
+        btns = ttk.Frame(body)
+        btns.grid(row=rowconfigure, column=0, columnspan=3,
+                   sticky="e", pady=(10, 0))
+        ttk.Button(btns, text="Cancel",
+                   command=win.destroy).grid(row=0, column=0,
+                                             padx=(0, 6))
+        ttk.Button(btns, text="Apply and Save",
+                   command=lambda: self._settings_apply(win, vars)
+                   ).grid(row=0, column=1)
+        win.grab_set()
+        win.focus_set()
+
+    def _browse_path(self, key, var):
+        if key in ("server_model_path",):
+            p = filedialog.askopenfilename(
+                title="Pick the file",
+                filetypes=[("GGUF models", "*.gguf"),
+                           ("All files", "*.*")])
+        elif key == "python_bin":
+            p = filedialog.askopenfilename(title="Pick the interpreter")
+        elif key == "library_db":
+            p = filedialog.asksaveasfilename(
+                title="Choose the index DB file",
+                defaultextension=".db")
+        else:
+            p = filedialog.askdirectory(title="Choose the folder")
+        if p:
+            var.set(p)
+
+    def _settings_apply(self, win, vars):
+        cfg = dict(self.cfg)
+        for _section, key, label, kind, _help in SETTINGS_FIELDS:
+            v = vars[key]
+            if kind == "bool":
+                cfg[key] = bool(v.get())
+            elif kind == "int":
+                raw = str(v.get()).strip()
+                try:
+                    cfg[key] = int(raw)
+                except ValueError:
+                    messagebox.showerror(
+                        APP_NAME, f"{label} must be a whole number; "
+                        f"{raw!r} is not. Fix it (or Cancel).")
+                    return
+            elif kind == "float":
+                raw = str(v.get()).strip()
+                try:
+                    cfg[key] = float(raw)
+                except ValueError:
+                    messagebox.showerror(
+                        APP_NAME, f"{label} must be a number; "
+                        f"{raw!r} is not. Fix it (or Cancel).")
+                    return
+            else:
+                cfg[key] = str(v.get()).strip()
+        self.cfg = cfg
+        if not save_config(self.cfg):
+            self.log_line("WARNING: could not save ~/.localcoder.json "
+                          "(unwritable?). Settings apply to this "
+                          "session only.")
+        self._refresh_toolbar()
+        win.destroy()
+        self.log_line("settings applied and saved (Settings dialog).")
+
+    def _refresh_toolbar(self):
+        """Push self.cfg back into the toolbar vars after Settings or a
+        config reload, so toolbar and dialog can never show different
+        truths."""
+        self.var_endpoint.set(self.cfg.get("endpoint", ""))
+        self.var_model.set(self.cfg.get("model", ""))
+        self.var_rounds.set(str(self.cfg.get("round_cap", 8)))
+        self.var_timeout.set(str(self.cfg.get("self_test_timeout_s",
+                                              120)))
+        self.var_temp.set(str(self.cfg.get("temperature", 0.2)))
+        self.var_agent.set(bool(self.cfg.get("agent_mode", False)))
+        self.var_network.set(self.cfg.get("network_mode", "offline"))
+        self.var_allowlist.set(self.cfg.get("fetch_allowlist", ""))
+        self.var_library_dir.set(self.cfg.get("library_dir", ""))
+        self.var_server_model.set(self.cfg.get("server_model_path", ""))
+        self.var_server_port.set(str(self.cfg.get("server_port", 8080)))
+        self.var_server_cpu.set(bool(self.cfg.get("server_cpu_only",
+                                                  True)))
+        if index_ok(self.cfg.get("library_db", "")):
+            self.var_library_status.set("index ready")
+
+    # -- menu handlers (v0.4.14) -------------------------------------------
+    def on_new_brief(self):
+        self.brief_txt.delete("1.0", "end")
+
+    def on_clear_log(self):
+        self.log_txt.config(state=tk.NORMAL)
+        self.log_txt.delete("1.0", "end")
+        self.log_txt.config(state=tk.DISABLED)
+
+    def on_open_runs(self):
+        """Reveal the runs folder in Finder / the file manager. The
+        path is named in the log either way — never a silent no-op."""
+        path = os.path.expanduser(self.cfg.get("runs_dir", "") or "")
+        if not path:
+            self.log_line("RUNS FOLDER: runs_dir is not set; nothing "
+                          "to open. Set it in Settings.")
+            return
+        os.makedirs(path, exist_ok=True)
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        elif sys.platform.startswith("linux"):
+            subprocess.Popen(["xdg-open", path])
+        else:
+            self.log_line(f"RUNS FOLDER: {path}")
+
+    def on_pick_library(self):
+        p = filedialog.askdirectory(
+            title="Choose the library corpus folder")
+        if p:
+            self.var_library_dir.set(p)
+
+    def on_reload_config(self):
+        if self.run and self.run.is_alive():
+            self.log_line("CONFIG RELOAD REFUSED — a run is in progress; "
+                          "reloading config mid-run would change the "
+                          "rules under a live model. Reload after it "
+                          "finishes.")
+            return
+        self.cfg = load_config()
+        self._refresh_toolbar()
+        self.log_line("config reloaded from ~/.localcoder.json.")
+
+    def on_about(self):
+        messagebox.showinfo(
+            APP_NAME,
+            f"{APP_NAME} v{APP_VERSION}\n\nA round-loop coding harness "
+            "for small local LLMs (llama-server / OpenAI-compatible "
+            "endpoints).\n\nDoctrine: no silent failures. Every channel "
+            "is bounded by a watchdog; every failure is named; every "
+            "verdict is audited.")
+
+    def on_readme(self):
+        """Open the shipped README; if it cannot be found, say so in
+        the log instead of doing nothing."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        for cand in (os.path.join(os.path.dirname(here), "README.md"),
+                     os.path.join(here, "README.md")):
+            if os.path.exists(cand):
+                if sys.platform == "darwin":
+                    subprocess.Popen(["open", cand])
+                elif sys.platform.startswith("linux"):
+                    subprocess.Popen(["xdg-open", cand])
+                else:
+                    self.log_line(f"README: {cand}")
+                return
+        self.log_line("README: not found next to the localcoder package "
+                      "(installed without docs?).")
 
     # -- main panes --------------------------------------------------------
     def _build_panes(self):

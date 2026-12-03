@@ -80,7 +80,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 212-check regression battery: channel fixtures (clean, honest-fail,
+A 233-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -89,7 +89,13 @@ tool-offering, fetch clipping). Headless: no server or display needed.
 ## Configuration
 
 `~/.localcoder.json` (created on first save; the legacy
-`~/.vibe-code-harness.json` is still read):
+`~/.vibe-code-harness.json` is still read). **Every field is also
+editable in the GUI**: the Settings dialog (menu bar → Config →
+Settings…, or Cmd-,) exposes every key below, grouped by section,
+with named validation (a bad number is refused, not silently
+coerced) and a save+apply that keeps the toolbar in sync. The
+regression battery enforces that every config key has a dialog
+field, so none can ship GUI-invisible:
 
 | field | default | meaning |
 |---|---|---|
@@ -148,7 +154,7 @@ localcoder/
   library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
-tests/run_tests.py         212-check regression battery (headless)
+tests/run_tests.py         233-check regression battery (headless)
 ```
 
 The package `__init__` re-exports the headless API and deliberately does
@@ -158,7 +164,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.13 (relaxed verdict names).
+its own project home. Version: v0.4.14 (Settings dialog + menubar).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -397,3 +403,34 @@ v0.4.13 (relaxed verdict names):
   FAIL (the rigging removal was also caught by the original channel
   fixture, layered coverage working).
 
+v0.4.14 (Settings dialog + menubar):
+- Everything in the config is reachable from the GUI. The new Settings
+  dialog (Cmd-,) carries one validated field per DEFAULT_CONFIG key —
+  the toolbar still holds the day-to-day few, but nothing is
+  config-file-only anymore. The battery parses the dialog's field
+  registry and fails if any DEFAULT_CONFIG key lacks a field (or names
+  a key that does not exist), so future config keys must arrive with
+  their GUI exposure. Bad numbers are refused by name; Cancel changes
+  nothing; Apply and Save persists and refreshes the toolbar.
+- macOS-standard pull-down menus mirror the toolbar: LocalCoder
+  (About / Settings / Quit), File (New brief, Import document…, Clear
+  documents, Open runs folder), Edit (Cut/Copy/Paste on the focused
+  widget, Clear log), Run (Run Cmd-R, Stop Cmd-., Check server),
+  Server (Start/Stop, Pick GGUF…), Library (Choose folder…, Build
+  index), Config (Settings…, Reload from disk) and Help (About, README).
+  Menu items share their handlers with the toolbar buttons, so the two
+  can never drift apart; real key bindings back the accelerator text.
+  Every no-op branch is named (reload refused mid-run, runs_dir unset,
+  README missing) — no silent nothing.
+- The agent phase now names it when the phase deadline clamps a model
+  call's bound ("…clamped to NNNs so the phase cannot overrun"). The
+  first live agent run (20261203-205434) died as an anonymous
+  "MODEL CALL FAILED: timed out" when the cumulative 900s phase budget
+  clamped the fourth call to the 200s left — indistinguishable from a
+  slow server. agent_phase_timeout_s is now a Settings field; raise it
+  for slow models (gpt-oss-120b wants ~2400s).
+- Battery: 233 checks. The v0414 fixtures cover registry completeness,
+  named validation, the menubar wiring, and a live scripted phase that
+  logs the clamp and still dies with the named phase-timeout message;
+  each guard was mutation-tested (registry minus one key, handler
+  rename, clamp-line removal — each a named FAIL).

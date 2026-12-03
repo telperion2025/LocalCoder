@@ -208,6 +208,15 @@ class HarnessRun(threading.Thread):
             # real: the phase cannot overrun by a whole chat_timeout_s.
             per_call = max(60, min(int(cfg["chat_timeout_s"]),
                                    int(remaining)))
+            if per_call < int(cfg["chat_timeout_s"]):
+                # v0.4.14: the live agent run (20261203-205434) died
+                # with "MODEL CALL FAILED: timed out" when the phase
+                # deadline clamped the call's socket bound to the 200s
+                # left — indistinguishable from a slow server. Name the
+                # clamp so the log says which bound actually fired.
+                self.log(f"agent phase deadline in {int(remaining)}s "
+                         f"— this model call's bound is clamped to "
+                         f"{per_call}s so the phase cannot overrun.")
             tools = offered_tools if calls < budget else None
             try:
                 outcome = self.chat_interruptible(cfg, transcript,

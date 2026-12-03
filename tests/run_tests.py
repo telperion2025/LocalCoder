@@ -438,6 +438,7 @@ def main():
     test_v0411_fixes(cfg)
     test_v0412_fixes(cfg)
     test_v0413_fixes(cfg)
+    test_v0414_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -1890,8 +1891,148 @@ def test_v0413_fixes(cfg):
               "safest" in sysc,
           "relaxed naming rule missing from the exemplar")
 
-    # 4. version
-    check("v0413:version-bumped", h.APP_VERSION == "0.4.13",
+    # 4. version (the exact pin moved to the v0.4.14 fixture)
+    check("v0413:version-at-least-0413",
+          tuple(int(x) for x in h.APP_VERSION.split(".")) >= (0, 4, 13),
+          h.APP_VERSION)
+
+
+def test_v0414_fixes(cfg):
+    """v0.4.14: every DEFAULT_CONFIG key is reachable from the GUI
+    (a data-driven Settings dialog the battery holds to completeness),
+    a macOS-standard menubar mirrors the toolbar's actions, and the
+    agent phase names it when the deadline clamps a model call's bound
+    (the 20261203-205434 live run died as an anonymous 'timed out')."""
+    import ast
+
+    print("v0.4.14 settings + menubar + clamp naming")
+
+    # -- 1. SETTINGS_FIELDS covers DEFAULT_CONFIG exactly ----------------
+    gpath = os.path.join(ROOT, "localcoder", "gui.py")
+    with open(gpath, encoding="utf-8") as f:
+        gsrc = f.read()
+    tree = ast.parse(gsrc)
+    registry = None
+    for node in tree.body:              # module-level assignment
+        if (isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name)
+                        and t.id == "SETTINGS_FIELDS"
+                        for t in node.targets)):
+            registry = [e.elts[1].value for e in node.value.elts]
+    check("v0414:settings-registry-found",
+          registry is not None, "SETTINGS_FIELDS missing from gui.py")
+    cfg_keys = set(h.DEFAULT_CONFIG)
+    reg_keys = set(registry or [])
+    check("v0414:settings-cover-every-config-key",
+          cfg_keys <= reg_keys,
+          f"keys with no GUI field: {sorted(cfg_keys - reg_keys)}")
+    check("v0414:settings-no-unknown-keys",
+          reg_keys <= cfg_keys,
+          f"registry entries that are not config keys: "
+          f"{sorted(reg_keys - cfg_keys)}")
+    check("v0414:settings-no-duplicate-entries",
+          len(registry or []) == len(reg_keys),
+          f"{len(registry or [])} entries, {len(reg_keys)} unique keys")
+
+    # -- 2. the dialog validates and persists loudly ---------------------
+    check("v0414:settings-validation-named",
+          "must be a whole number" in gsrc
+          and "must be a number" in gsrc
+          and "_settings_apply" in gsrc and "on_settings" in gsrc,
+          "named number-validation or apply path missing")
+    check("v0414:settings-persist-plus-toolbar-refresh",
+          "save_config(self.cfg)" in gsrc and "_refresh_toolbar" in gsrc
+          and gsrc.count("_refresh_toolbar()") >= 2,
+          "settings must save and refresh the toolbar after apply "
+          "and reload")
+
+    # -- 3. the menubar mirrors the toolbar -----------------------------
+    for label in ("File", "Edit", "Run", "Server", "Library",
+                  "Config", "Help"):
+        check(f"v0414:menu-{label.lower()}",
+              f'add_cascade(label="{label}"' in gsrc,
+              f"the {label} menu is missing")
+    check("v0414:menubar-installed",
+          "self.root.config(menu=self.menubar)" in gsrc,
+          "the menubar is never attached to the window")
+    # (the menu wiring is checked per item on whitespace-collapsed
+    # source — the add_command calls wrap across lines, and a generic
+    # "command=self.on_run" match is satisfied by the toolbar button
+    # and let a detached menu item through mutation testing)
+    flat = " ".join(gsrc.split())
+    check("v0414:menus-share-handlers",
+          all(s in flat for s in (
+              'app.add_command(label="Settings…", '
+              'command=self.on_settings',
+              'm_cfg.add_command(label="Settings…", '
+              'command=self.on_settings',
+              'app.add_command(label=f"Quit {APP_NAME}", '
+              'command=self._on_close',
+              'm_file.add_command(label="Import document…", '
+              'command=self.on_import',
+              'm_run.add_command(label="Run", command=self.on_run',
+              'm_run.add_command(label="Stop", command=self.on_stop',
+              'm_run.add_command(label="Check server", '
+              'command=self.on_check',
+              'm_server.add_command(label="Start server", '
+              'command=self.on_start_server',
+              'm_server.add_command(label="Stop server", '
+              'command=self.on_stop_server',
+              'm_lib.add_command(label="Build index", '
+              'command=self.on_build_index')),
+          "a menu item stopped sharing its handler with the toolbar")
+    check("v0414:menu-key-bindings",
+          gsrc.count("bind_all(") >= 6,
+          "the accelerators need real key bindings")
+    check("v0414:menu-guards-not-stripped",
+          "CONFIG RELOAD REFUSED" in gsrc
+          and "runs_dir is not set" in gsrc,
+          "menu handlers must name their no-op branches")
+
+    # -- 4. the phase clamp is named before it can fire ------------------
+    rpath = os.path.join(ROOT, "localcoder", "runner.py")
+    with open(rpath, encoding="utf-8") as f:
+        rsrc = f.read()
+    check("v0414:clamp-named-in-source",
+          "clamped to" in rsrc and
+          "per_call < int(cfg[\"chat_timeout_s\"])" in rsrc,
+          "the agent phase must log when the deadline clamps a call")
+
+    # behavioral: a phase whose deadline is closer than the chat bound
+    # logs the clamp line, and a tool loop that cannot converge inside
+    # the deadline still dies with the named phase-timeout message.
+    # (A FINAL reply that lands slightly late is legitimate late
+    # convergence, not a foul — the deadline polices non-converging
+    # tool loops, so the probe uses one.)
+    def slow_chat(c, m, t, tools=None):
+        time.sleep(0.7)
+        return ("", {"prompt_tokens": 1, "completion_tokens": 1},
+                [{"id": "t", "function": {
+                    "name": "write_file",
+                    "arguments": json.dumps(
+                        {"path": "x.txt", "content": "x"})}}])
+    old_chat, old_ident = h.transport.chat, h.transport.check_identity
+    h.transport.chat = slow_chat
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+    logs = []
+    try:
+        scfg = dict(cfg, agent_mode=True, round_cap=1,
+                    runs_dir=tempfile.mkdtemp(prefix="lcr14-"),
+                    agent_max_tool_calls=12, chat_timeout_s=1200,
+                    agent_phase_timeout_s=2, ctx_warning_tokens=99999)
+        h.HarnessRun(scfg, "brief", "", logs.append, lambda: None).run()
+    finally:
+        h.transport.chat = old_chat
+        h.transport.check_identity = old_ident
+    joined = "\n".join(logs)
+    check("v0414:clamp-logged-live",
+          "bound is clamped to" in joined, joined[:400])
+    check("v0414:phase-timeout-still-named",
+          "AGENT PHASE TIMED OUT" in joined
+          and "RUN CLEAN" not in joined, joined[-200:])
+
+    # -- 5. version pin (newest fixture owns the exact pin) -------------
+    check("v0414:version-bumped", h.APP_VERSION == "0.4.14",
           h.APP_VERSION)
 
 
