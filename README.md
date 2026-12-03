@@ -80,7 +80,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 194-check regression battery: channel fixtures (clean, honest-fail,
+A 206-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -108,6 +108,9 @@ tool-offering, fetch clipping). Headless: no server or display needed.
 | agent_phase_timeout_s | 900 | wall clock for a round's tool phase |
 | network_mode | offline | offline / fetch / open |
 | fetch_allowlist | (empty) | domains for fetch mode; empty = allow all |
+| context_window | 8192 | assumed KV window; match an external server's --ctx-size |
+| ctx_compress_fraction | 0.6 | compress feedback once a prompt passes this fraction of the window |
+| ctx_keep_feedback | 2 | newest feedback items kept when compression fires |
 
 ## Docs
 
@@ -145,7 +148,7 @@ localcoder/
   library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
-tests/run_tests.py         194-check regression battery (headless)
+tests/run_tests.py         206-check regression battery (headless)
 ```
 
 The package `__init__` re-exports the headless API and deliberately does
@@ -155,7 +158,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.11 (self-test exemplar).
+its own project home. Version: v0.4.12 (context meter).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -347,4 +350,27 @@ v0.4.11 (self-test exemplar):
 - Battery: 194 checks; the v0411 fixtures were mutation-tested
   (exemplar removal, sentinel-substitution removal, foul-wording
   revert — each produced named FAILs).
+
+v0.4.12 (context meter + compression):
+- The run log now shows the context budget: a "context window:
+  N tokens" banner at run start, and after every generation a
+  meter line "context: used/window tokens used (P% of window)" —
+  in normal mode the round's full footprint (prompt + completion),
+  in agent mode the phase's peak prompt. No more guessing how close
+  a run is to the edge.
+- Named, deterministic between-round compression: once a round's
+  prompt passes ctx_compress_fraction of context_window, the
+  accumulated PREVIOUS ERRORS are trimmed to the newest
+  ctx_keep_feedback items, the log names the trigger
+  (CONTEXT COMPRESSED), and the model sees a marker line where the
+  older feedback was — never a silent deletion. Trim-oldest/
+  keep-newest is standard transcript practice (opencode,
+  Apache-2.0, does the same); this implementation is LocalCoder's
+  own.
+- New config keys: context_window, ctx_compress_fraction,
+  ctx_keep_feedback (documented in the table above). Battery: 206
+  checks; the v0412 fixtures cover the unit thresholds and two
+  scripted end-to-end runs (normal and agent), and were
+  mutation-tested (compression call, normal-mode meter, agent
+  peak meter — each removal produced a named FAIL).
 

@@ -436,6 +436,7 @@ def main():
     test_v049_fixes(cfg)
     test_v0410_fixes(cfg)
     test_v0411_fixes(cfg)
+    test_v0412_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -1699,9 +1700,109 @@ def test_v0411_fixes(cfg):
           and "not 'PASS Basic print'" in joined,
           joined[-200:])
 
-    # 4. version
-    check("v0411:version-bumped",
-          h.APP_VERSION == "0.4.11", h.APP_VERSION)
+    # 4. version floor (the exact pin moves to the newest fixture)
+    check("v0411:version-at-least-0411",
+          tuple(int(x) for x in h.APP_VERSION.split(".")) >= (0, 4, 11),
+          h.APP_VERSION)
+
+
+def test_v0412_fixes(cfg):
+    """v0.4.12: the context meter (window size + per-round usage in
+    the log) and named, deterministic between-round compression."""
+    print("v0.4.12 context meter + compression")
+
+    # 1. config keys exist with sane defaults
+    for key, want in (("context_window", 8192),
+                      ("ctx_compress_fraction", 0.6),
+                      ("ctx_keep_feedback", 2)):
+        check(f"v0412:config-{key}",
+              h.DEFAULT_CONFIG.get(key) == want,
+              repr(h.DEFAULT_CONFIG.get(key)))
+
+    # 2. unit: _maybe_compress_errors fires past the threshold,
+    # keeps the newest items, names the trigger, and no-ops below
+    rcfg = dict(cfg, runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+                context_window=1000, ctx_compress_fraction=0.6,
+                ctx_keep_feedback=2)
+    rlogs = []
+    runner = h.HarnessRun(rcfg, "b", "", rlogs.append, lambda: None)
+    errs = ["e1", "e2", "e3", "e4", "e5"]
+    out, compressed = runner._maybe_compress_errors(rcfg, errs, 700)
+    check("v0412:compress-fires",
+          compressed and out[0].startswith("(context compressed")
+          and out[1:] == ["e4", "e5"]
+          and any("dropping 3 older item(s)" in l for l in rlogs),
+          repr(out) + " | " + "; ".join(rlogs))
+    out, compressed = runner._maybe_compress_errors(rcfg, errs, 500)
+    check("v0412:compress-noop-below-threshold",
+          not compressed and out == errs, repr(out))
+    out, compressed = runner._maybe_compress_errors(rcfg, ["e1"], 700)
+    check("v0412:compress-noop-short-list",
+          not compressed and out == ["e1"], repr(out))
+
+    # 3. behavioral (scripted, normal mode): meter lines each round;
+    # a fat prompt after a failed round triggers compression and the
+    # next round still runs
+    BAD = ("```python\nimport sys\n"
+           "if '--self-test' in sys.argv:\n"
+           "    print('FAIL one: expected 1, got 2')\n"
+           "    print('PASS=0 | FAIL=1')\n"
+           "print('bad')\n```")
+    GOOD = ("```python\nimport sys\n"
+            "if '--self-test' in sys.argv:\n"
+            "    print('PASS alpha')\n"
+            "    print('PASS=1 | FAIL=0')\n"
+            "print('done')\n```")
+    ncfg = dict(cfg, agent_mode=False, round_cap=3,
+                runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+                context_window=1000, ctx_compress_fraction=0.5,
+                ctx_keep_feedback=1)
+    seq = [
+        {"content": BAD, "usage": {"prompt_tokens": 600,
+                                    "completion_tokens": 50},
+         "tool_calls": []},
+        {"content": GOOD, "usage": {"prompt_tokens": 700,
+                                     "completion_tokens": 20},
+         "tool_calls": []},
+    ]
+    logs, joined = _scripted_run(ncfg, seq)
+    check("v0412:window-banner",
+          "context window: 1000 tokens" in joined, joined[:400])
+    check("v0412:meter-line-per-round",
+          joined.count("context: ") >= 2
+          and "650/1000 tokens used (65% of window" in joined,
+          [l for l in logs if l.startswith("context: ")])
+    check("v0412:compress-logged-in-run",
+          "CONTEXT COMPRESSED: the last round's prompt was 600"
+          in joined and "dropping 1 older item(s)" in joined,
+          joined[-400:])
+    check("v0412:run-survives-compression",
+          "RUN CLEAN at round 2" in joined, joined[-300:])
+
+    # 4. behavioral (scripted, agent mode): the phase peak is metered
+    acfg = dict(cfg, agent_mode=True, round_cap=1,
+                runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+                agent_max_tool_calls=4, context_window=1000)
+    aseq = [
+        {"content": "", "usage": {"prompt_tokens": 300,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t1", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "program.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        {"content": "final", "usage": {"prompt_tokens": 420,
+                                       "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+    alogs, ajoined = _scripted_run(acfg, aseq)
+    check("v0412:agent-phase-peak-metered",
+          "context: 420/1000 tokens used (42% of window" in ajoined,
+          [l for l in alogs if l.startswith("context: ")])
+
+    # 5. version
+    check("v0412:version-bumped", h.APP_VERSION == "0.4.12",
+          h.APP_VERSION)
 
 
 if __name__ == "__main__":

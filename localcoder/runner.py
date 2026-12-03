@@ -30,6 +30,59 @@ class HarnessRun(threading.Thread):
     def log(self, msg):
         self.log_fn(f"[{time.strftime('%H:%M:%S')}] {msg}")
 
+    def _ctx_window(self, cfg):
+        """v0.4.12: the assumed KV context window, from the
+        context_window config. Set it to match an external server's
+        --ctx-size; the in-house starter's window is server_ctx."""
+        try:
+            w = int(cfg.get("context_window", 0))
+        except (TypeError, ValueError):
+            w = 0
+        return w if w > 0 else 8192
+
+    def _ctx_line(self, cfg, used):
+        """One round's context meter line. `used` is the KV footprint
+        (prompt + completion tokens of the call just made)."""
+        w = self._ctx_window(cfg)
+        pct = (100 * used) // w
+        return (f"context: {used}/{w} tokens used ({pct}% of window, "
+                "window from the context_window config)")
+
+    def _maybe_compress_errors(self, cfg, errors, prompt_tokens):
+        """v0.4.12: named, deterministic context compression between
+        rounds. When the previous round's prompt passed
+        ctx_compress_fraction of the window, keep only the newest
+        ctx_keep_feedback items and mark the omission. Trim-oldest,
+        keep-newest is standard practice (opencode, Apache-2.0,
+        trims transcripts the same way; this implementation is ours).
+        Compression is LOUD: the log names the trigger and the model
+        sees a marker where older feedback was — never a silent
+        deletion. Returns (errors, compressed?)."""
+        w = self._ctx_window(cfg)
+        try:
+            frac = float(cfg.get("ctx_compress_fraction", 0.6))
+        except (TypeError, ValueError):
+            frac = 0.6
+        frac = min(0.95, max(0.1, frac))
+        try:
+            keep = max(1, int(cfg.get("ctx_keep_feedback", 2)))
+        except (TypeError, ValueError):
+            keep = 2
+        thresh = int(w * frac)
+        if prompt_tokens <= thresh or len(errors) <= keep:
+            return errors, False
+        dropped = len(errors) - keep
+        self.log(f"CONTEXT COMPRESSED: the last round's prompt was "
+                 f"{prompt_tokens} tokens, past {thresh} "
+                 f"({int(frac * 100)}% of the {w}-token window). "
+                 f"Keeping the newest {keep} feedback item(s); "
+                 f"dropping {dropped} older item(s).")
+        marker = (f"(context compressed to fit the window: {dropped} "
+                   "older feedback item(s) from earlier rounds were "
+                   "omitted; only the freshest feedback follows. "
+                   "Fix the defects below.)")
+        return [marker] + list(errors[-keep:]), True
+
     def mk_run_dir(self):
         stamp = time.strftime("%Y%m%d-%H%M%S")
         base = os.path.join(self.cfg["runs_dir"], stamp)
@@ -126,6 +179,7 @@ class HarnessRun(threading.Thread):
         budget = int(cfg["agent_max_tool_calls"])
         warn = int(cfg["ctx_warning_tokens"])
         warned = False
+        peak_in = 0  # v0.4.12: the phase's largest prompt, for the meter
         calls = 0
         refusals = 0  # consecutive post-budget refusals; spam aborts the phase
         transcript = list(messages)
@@ -167,6 +221,8 @@ class HarnessRun(threading.Thread):
             content, usage, tool_calls = outcome
             in_tok = usage.get("prompt_tokens", 0)
             out_tok = usage.get("completion_tokens", 0)
+            if in_tok > peak_in:
+                peak_in = in_tok
             if in_tok > warn and not warned:
                 warned = True
                 self.log(f"WARNING: agent transcript already {in_tok} "
@@ -290,6 +346,8 @@ class HarnessRun(threading.Thread):
             # No tool calls: final reply.
             self.log(f"model returned {in_tok} in / {out_tok} out tokens "
                      f"(final agent reply, {calls} tool call(s) used)")
+            self._phase_peak = peak_in
+            self.log(self._ctx_line(cfg, peak_in))
             return content, transcript
 
     def run(self):
@@ -325,6 +383,8 @@ class HarnessRun(threading.Thread):
 
         run_dir = self.mk_run_dir()
         self.log(f"run directory: {run_dir}")
+        self.log(f"context window: {self._ctx_window(cfg)} tokens "
+                 "(context_window config)")
 
         brief_path = os.path.join(run_dir, "brief.txt")
         with open(brief_path, "w", encoding="utf-8") as f:
@@ -334,6 +394,7 @@ class HarnessRun(threading.Thread):
 
         prior_code = None
         errors = []
+        last_prompt = 0  # v0.4.12: previous round's prompt size
         last_code = None  # last artifact sent to verification
         rounds = int(cfg["round_cap"])
         agent_mode = bool(cfg.get("agent_mode"))
@@ -348,6 +409,10 @@ class HarnessRun(threading.Thread):
 
             self.log(f"--- ROUND {round_no}/{rounds} — generating "
                       f"(temperature={cfg['temperature']})")
+            # v0.4.12: compress accumulated feedback when the previous
+            # round's prompt passed the window budget
+            errors, _compressed = self._maybe_compress_errors(
+                cfg, errors, last_prompt)
             messages = build_messages(cfg, self.brief, self.docs,
                                       round_no, errors)
             # v0.1: prior code re-injection handled via PREVIOUS ERRORS;
@@ -357,6 +422,7 @@ class HarnessRun(threading.Thread):
                 if agent_out is None:
                     return
                 content, _transcript = agent_out
+                last_prompt = getattr(self, "_phase_peak", 0)
                 prog = os.path.join(self.ws_dir, "program.py")
                 if os.path.exists(prog):
                     with open(prog, "r", encoding="utf-8") as f:
@@ -400,6 +466,7 @@ class HarnessRun(threading.Thread):
                     return
                 content, usage, _tool_calls = outcome
                 in_tok = usage.get("prompt_tokens", 0)
+                last_prompt = in_tok
                 warn = int(cfg["ctx_warning_tokens"])
                 if in_tok > warn and round_no == 1:
                     self.log(f"WARNING: prompt already {in_tok} tokens "
@@ -407,6 +474,8 @@ class HarnessRun(threading.Thread):
                              "before context exhaustion.")
                 self.log(f"model returned {in_tok} in / "
                          f"{usage.get('completion_tokens', 0)} out tokens")
+                self.log(self._ctx_line(
+                    cfg, in_tok + int(usage.get("completion_tokens", 0))))
                 code = extract_code_block(content)
                 if not code:
                     self.log("EXTRACTION FAIL: no ```python code block in "

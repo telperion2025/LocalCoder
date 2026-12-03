@@ -4,7 +4,7 @@ import os
 import sys
 
 APP_NAME = "LocalCoder"
-APP_VERSION = "0.4.11"
+APP_VERSION = "0.4.12"
 
 # --------------------------------------------------------------------------
 # Config
@@ -48,6 +48,10 @@ DEFAULT_CONFIG = {
     "server_cpu_only": True,          # --n-gpu-layers 0 unless unticked
     "server_start_timeout_s": 180,    # CPU load of a 3B can take a while
     "server_ctx": 8192,               # passed as --ctx-size
+    # --- context meter + compression (v0.4.12) ---
+    "context_window": 8192,            # assumed KV window; match an external server's --ctx-size
+    "ctx_compress_fraction": 0.6,     # compress feedback once a prompt passes this fraction of the window
+    "ctx_keep_feedback": 2,           # newest feedback items kept when compression fires
 }
 
 
