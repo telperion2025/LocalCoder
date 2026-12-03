@@ -50,6 +50,8 @@ def extract_code_block(text):
     tags (```PYTHON), code starting on the fence line
     (```python x = 1), and 3-or-more-backtick fences (the
     2026-12-03 review, fix 8 — each miss cost a whole round)."""
+    if not text:
+        return None
     fence = re.search(
         r"```+(?:[A-Za-z][\w.+-]*)?[ \t\r]*\n(.*?)```+",
         text, re.IGNORECASE | re.DOTALL)

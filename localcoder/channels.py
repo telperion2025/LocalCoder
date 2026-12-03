@@ -156,6 +156,22 @@ def channel_selftest(path, cfg):
         ]
         return verdict, lines
 
+    # Channel D (2026-12-03 review, cycle 3): the program's own exit
+    # status is a verdict too. A self-test that prints PASS lines and a
+    # clean summary but exits nonzero is contradicting itself — the
+    # exit code is real information and a clean verdict must never
+    # ignore it (RUN CLEAN is a certificate).
+    if code != 0:
+        lines = [
+            f"SELF-TEST EXITED WITH CODE {code} after printing its "
+            "verdict lines. A nonzero exit code contradicts the "
+            "printed verdict: exit 0 after the summary line, or print "
+            "a FAIL line and reflect it in the summary."]
+        lines.extend(fails[:40])
+        lines.append(f"SUMMARY: {summary.group(0) if summary else ''}"
+                     f" exit code {code}.")
+        return "fail", lines
+
     feedback = []
     for line in fails[:40]:  # FAIL-line economy on crowded rounds
         feedback.append(line)

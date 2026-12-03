@@ -153,7 +153,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.2 (review fixes 1-8).
+its own project home. Version: v0.4.3 (second review).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -181,3 +181,16 @@ v0.4.2 (fixes 4-8 of the same review):
 - extract_code_block accepts the fences small models actually write:
   any-case language tags (```PYTHON), code on the fence line
   (```python x = 1), and 3+-backtick fences.
+
+v0.4.3 (second full review):
+- Malformed agent tool calls (dict arguments, missing function name,
+  missing call id, non-object arguments) are named ERRORs the model
+  can react to; they no longer kill the run as HARNESS ERROR.
+- Runs are refused loudly on round_cap < 1 or an unknown network_mode.
+- Same-second runs never share a run directory.
+- list_files names its 400-file clipping; build_index reports a bad
+  index-db path as a skip instead of raising; index_ok verifies the
+  FTS schema, not just table existence.
+- The self-test channel treats a nonzero exit code after verdict
+  lines as a fail: the program's exit status is a verdict too.
+- transport.chat normalizes a missing/None usage block.

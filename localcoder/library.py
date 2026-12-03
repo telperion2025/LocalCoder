@@ -83,12 +83,16 @@ def chunk_text(text):
 
 
 def index_ok(db_path):
-    """True if a usable FTS5 index exists at db_path."""
+    """True if a usable FTS5 index exists at db_path. Verifies the
+    schema, not just table existence: any sqlite file with a plain
+    `chunks` table used to pass this check, and then every
+    search_library call errored (2026-12-03 review, cycle 2)."""
     if not db_path or not os.path.exists(db_path):
         return False
     try:
         db = sqlite3.connect(db_path)
-        db.execute("SELECT count(*) FROM chunks").fetchone()
+        db.execute("SELECT book, path, idx, offset, text FROM chunks "
+                   "WHERE chunks MATCH 'x' LIMIT 0").fetchone()
         db.close()
         return True
     except sqlite3.Error:
@@ -104,7 +108,14 @@ def build_index(corpus_dir, db_path, log_fn=None):
 
     if not os.path.isdir(corpus_dir):
         return 0, 0, [f"not a directory: {corpus_dir}"]
-    db = sqlite3.connect(db_path)
+    try:
+        db = sqlite3.connect(db_path)
+    except sqlite3.Error as exc:
+        # a bad db path (a directory, an unwritable location) must be a
+        # reported skip, never a raised exception through the headless
+        # API (2026-12-03 review, cycle 2)
+        return 0, 0, [f"cannot open index db {db_path}: {exc}"]
+    db.execute("DROP TABLE IF EXISTS chunks")
     db.execute("DROP TABLE IF EXISTS chunks")
     db.execute("CREATE VIRTUAL TABLE chunks USING fts5("
                "book, path, idx, offset, text)")

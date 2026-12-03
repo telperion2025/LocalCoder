@@ -195,7 +195,11 @@ def tool_execute(*, ws, cfg, name, args):
                 for fn in sorted(filenames):
                     entries.append(fn if rel == "."
                                    else os.path.join(rel, fn))
-            return _clip("\n".join(entries[:400]) or "(workspace empty)")
+            listing = "\n".join(entries[:400]) or "(workspace empty)"
+            if len(entries) > 400:
+                listing += (f"\n... (listing clipped: {len(entries)} files "
+                            "exist; the listing shows only the first 400)")
+            return _clip(listing)
         if name == "read_file":
             p = _safe_path(ws, args["path"])
             with open(p, "r", encoding="utf-8", errors="replace") as f:

@@ -33,6 +33,12 @@ class HarnessRun(threading.Thread):
     def mk_run_dir(self):
         stamp = time.strftime("%Y%m%d-%H%M%S")
         base = os.path.join(self.cfg["runs_dir"], stamp)
+        n = 1
+        while os.path.exists(base) and os.listdir(base):
+            # two runs in the same second must not share a directory
+            # (briefs and artifacts would mix silently)
+            n += 1
+            base = os.path.join(self.cfg["runs_dir"], f"{stamp}-{n}")
         os.makedirs(base, exist_ok=True)
         self.run_dir = base
         return base
@@ -142,20 +148,41 @@ class HarnessRun(threading.Thread):
                                    "content": content or None,
                                    "tool_calls": tool_calls})
                 for tc in tool_calls:
-                    fname = tc["function"]["name"]
-                    try:
-                        fargs = json.loads(
-                            tc["function"].get("arguments") or "{}")
-                    except ValueError as exc:
-                        fargs = None
-                        result = f"ERROR: malformed tool arguments: {exc}"
-                    if fargs is not None:
+                    # Defensive per-call parsing (2026-12-03 review,
+                    # cycle 1): a small model can emit dict arguments,
+                    # missing names or missing ids. A malformed call is
+                    # a named ERROR the model can react to — never a
+                    # HARNESS ERROR that kills the whole run.
+                    cid = tc.get("id") or f"malformed-{calls}"
+                    fn = (tc.get("function") or {})
+                    fname = fn.get("name")
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, dict):
+                        fargs = raw_args
+                    else:
+                        try:
+                            fargs = json.loads(raw_args or "{}")
+                        except (ValueError, TypeError) as exc:
+                            fargs = None
+                            result = (f"ERROR: malformed tool "
+                                      f"arguments: {exc}")
+                    if not fname:
+                        result = ("ERROR: tool call is missing its "
+                                  "function name; call a tool from the "
+                                  "offered list by name.")
+                    elif fargs is None:
+                        pass
+                    elif not isinstance(fargs, dict):
+                        result = ("ERROR: tool arguments must be a JSON "
+                                  "object, not "
+                                  f"{type(fargs).__name__}.")
+                    else:
                         self.log(f"  tool: {fname}("
                                  + ", ".join(sorted(fargs)) + ")")
                         result = tool_execute(ws=self.ws_dir, cfg=cfg,
                                               name=fname, args=fargs)
                     transcript.append({"role": "tool",
-                                       "tool_call_id": tc["id"],
+                                       "tool_call_id": cid,
                                        "content": result})
                     calls += 1
                 if calls >= budget:
@@ -184,6 +211,18 @@ class HarnessRun(threading.Thread):
         self.log(msg)
         if not ok:
             self.log("run refused by identity guard.")
+            return
+
+        rounds = int(cfg["round_cap"])
+        if rounds < 1:
+            self.log(f"run refused: round_cap={cfg['round_cap']} is "
+                      "not a positive number. Fix the config.")
+            return
+        if cfg.get("network_mode", "offline") not in ("offline", "fetch",
+                                                      "open"):
+            self.log(f"run refused: network_mode="
+                      f"{cfg.get('network_mode')!r} is not one of "
+                      "offline/fetch/open. Fix the config.")
             return
 
         run_dir = self.mk_run_dir()
@@ -233,7 +272,8 @@ class HarnessRun(threading.Thread):
                                   "workspace and your final reply had no "
                                   "code block. Use write_file to create "
                                   "program.py before answering."]
-                        self.write(f"round-{round_no}-raw.txt", content)
+                        self.write(f"round-{round_no}-raw.txt",
+                                   content or "(no content in reply)")
                         continue
             else:
                 try:
@@ -264,7 +304,8 @@ class HarnessRun(threading.Thread):
                     errors = ["Your previous reply contained no ```python "
                               "code block. Output the program inside one, "
                               "nothing else."]
-                    self.write(f"round-{round_no}-raw.txt", content)
+                    self.write(f"round-{round_no}-raw.txt",
+                               content or "(no content in reply)")
                     continue
 
             artifact = os.path.join(run_dir, f"round-{round_no}.py")

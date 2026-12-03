@@ -49,6 +49,7 @@ def chat(cfg, messages, timeout_s, tools=None):
     resp = http_json("POST", url, payload, cfg.get("api_key", ""),
                      timeout_s)
     msg = resp["choices"][0]["message"]
-    usage = resp.get("usage", {})
+    usage = resp.get("usage") or {}  # malformed/absent usage must not
+    # crash callers with AttributeError (2026-12-03 review, cycle 4)
     return msg.get("content") or "", usage, msg.get("tool_calls") or []
 

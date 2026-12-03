@@ -426,6 +426,8 @@ def main():
     test_library(cfg)
     test_v041_fixes(cfg)
     test_v042_fixes(cfg)
+    test_cycle12(cfg)
+    test_cycle3(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -726,6 +728,145 @@ def test_v042_fixes(cfg):
               f"got {got!r}")
     check("fix8:no-fence-still-none",
           h.extract_code_block("no fences") is None)
+
+
+
+
+def test_cycle12(cfg):
+    """Second-review fixes: malformed agent tool calls fed back as named
+    ERRORs (not run-killing HARNESS ERRORs), run refusal on bad
+    round_cap/network_mode, run-dir collision-proofing, named list_files
+    clipping, schema-verified index_ok, and db-open failures returned
+    as skips."""
+    import sqlite3
+
+    print("review cycle 1-2 fixes")
+
+    # --- malformed tool calls: named ERRORs, run survives -------------
+    for tag, tc in [
+        ("dict-args", {"id": "t1", "type": "function",
+                       "function": {"name": "list_files",
+                                    "arguments": {"path": "x"}}}),
+        ("missing-name", {"id": "t2", "type": "function",
+                          "function": {"arguments": "{}"}}),
+        ("missing-id", {"type": "function",
+                        "function": {"name": "list_files",
+                                     "arguments": "{}"}}),
+        ("list-args", {"id": "t4", "type": "function",
+                       "function": {"name": "list_files",
+                                    "arguments": "[1, 2]"}}),
+    ]:
+        c = dict(cfg, agent_mode=True,
+                 runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+                 agent_max_tool_calls=4, round_cap=2)
+        seq = [
+            {"content": "", "usage": {"prompt_tokens": 5,
+                                      "completion_tokens": 5},
+             "tool_calls": [tc]},
+            {"content": "final", "usage": {"prompt_tokens": 5,
+                                           "completion_tokens": 2},
+             "tool_calls": []},
+        ]
+        _logs, joined = _scripted_run(c, seq)
+        check(f"cyc:malformed-{tag}-run-survives",
+              "HARNESS ERROR" not in joined and
+              "EXTRACTION FAIL" in joined, joined[-200:])
+
+    # --- run refusal on bad config values ------------------------------
+    c = dict(cfg, agent_mode=True,
+             runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+             agent_max_tool_calls=4, round_cap=0)
+    _logs, joined = _scripted_run(c, [])
+    check("cyc:round-cap-0-refused-loudly",
+          "run refused" in joined and "round_cap" in joined, joined[:200])
+    c = dict(cfg, agent_mode=True,
+             runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+             network_mode="wide-open", agent_max_tool_calls=4)
+    _logs, joined = _scripted_run(c, [])
+    check("cyc:bad-network-mode-refused",
+          "run refused" in joined and "network_mode" in joined,
+          joined[:200])
+
+    # --- same-second runs get distinct run directories ----------------
+    ra = tempfile.mkdtemp(prefix="lcruns-")
+    c = dict(cfg, agent_mode=True, runs_dir=ra,
+             agent_max_tool_calls=4, round_cap=2)
+    seq = [{"content": "final", "usage": {"prompt_tokens": 5,
+                                         "completion_tokens": 2},
+            "tool_calls": []}]
+    dirs = []
+    for _ in range(2):
+        logs, _j = _scripted_run(dict(c, runs_dir=ra), list(seq))
+        dirs += [l.split("run directory: ")[-1]
+                 for l in logs if "run directory:" in l]
+    check("cyc:run-dirs-never-collide", len(set(dirs)) == len(dirs),
+          str(dirs))
+
+    # --- list_files clipping is named ----------------------------------
+    ws = tempfile.mkdtemp(prefix="lcws-")
+    for i in range(450):
+        with open(os.path.join(ws, f"f{i:03d}.txt"), "w") as f:
+            f.write("x")
+    r = h.tool_execute(ws=ws, cfg=cfg, name="list_files", args={})
+    check("cyc:list-files-clip-named", "listing clipped" in r, r[-100:])
+
+    # --- index_ok verifies the FTS schema -----------------------------
+    d = tempfile.mkdtemp(prefix="lcidx-")
+    fake = os.path.join(d, "fake.db")
+    db = sqlite3.connect(fake)
+    db.execute("CREATE TABLE chunks (foo, bar)")
+    db.commit()
+    db.close()
+    check("cyc:index-ok-rejects-non-fts-db", not h.index_ok(fake))
+
+    # --- build_index db-open failure is a skip, not an exception ------
+    corpus = os.path.join(d, "corpus")
+    os.makedirs(corpus)
+    with open(os.path.join(corpus, "a.txt"), "w") as f:
+        f.write("hello world " * 50)
+    try:
+        books, chunks, skipped = h.build_index(corpus, d)  # db path = dir
+        check("cyc:build-index-db-dir-is-skip",
+              books == 0 and skipped and "cannot open" in skipped[0],
+              f"{books} {skipped}")
+    except Exception as exc:
+        check("cyc:build-index-db-dir-is-skip", False, repr(exc))
+
+
+
+
+def test_cycle3(cfg):
+    """Review cycle 3: a nonzero exit code after verdict lines is a
+    fail, never a silent clean (the program's exit status is a verdict
+    too — RUN CLEAN is a certificate)."""
+    print("review cycle 3 fix")
+    d = tempfile.mkdtemp(prefix="lc3-")
+
+    def run_src(name, src, c=None):
+        p = os.path.join(d, name + ".py")
+        with open(p, "w") as f:
+            f.write(src)
+        return h.channel_selftest(p, c or cfg)
+
+    verdict, _fb = run_src("exit1_clean",
+                           "print('PASS a')\n"
+                           "print('PASS=1 | FAIL=0')\n"
+                           "import sys; sys.exit(1)\n")
+    check("cyc3:exit1-after-clean-is-fail", verdict == "fail", verdict)
+    verdict, _fb = run_src("sysexit3_clean",
+                           "print('PASS a')\n"
+                           "print('PASS=1 | FAIL=0')\n"
+                           "raise SystemExit(3)\n")
+    check("cyc3:sysexit3-after-clean-is-fail", verdict == "fail", verdict)
+    verdict, _fb = run_src("exit0_clean",
+                           "print('PASS a')\n"
+                           "print('PASS=1 | FAIL=0')\n")
+    check("cyc3:exit0-still-clean", verdict == "clean", verdict)
+    verdict, _fb = run_src("exit1_with_fail",
+                           "print('FAIL a: x')\n"
+                           "print('PASS=0 | FAIL=1')\n"
+                           "import sys; sys.exit(1)\n")
+    check("cyc3:exit1-with-fails-is-fail", verdict == "fail", verdict)
 
 
 if __name__ == "__main__":
