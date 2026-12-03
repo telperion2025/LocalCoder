@@ -8,6 +8,7 @@ import time
 
 from . import transport
 from .channels import channel_lint, channel_selftest
+from .library import index_ok
 from .prompts import build_messages, extract_code_block
 from .tools import TOOLS_SPEC, tool_execute
 
@@ -77,12 +78,18 @@ class HarnessRun(threading.Thread):
         warned = False
         calls = 0
         transcript = list(messages)
-        # Tools on offer depend on the network policy: offline runs
-        # never see fetch_url.
+        # Tools on offer depend on the network policy and the library:
+        # offline runs never see fetch_url; search_library appears only
+        # when a usable index exists.
         mode = cfg.get("network_mode", "offline")
+        has_library = index_ok(cfg.get("library_db", ""))
         offered_tools = [t for t in TOOLS_SPEC
-                         if mode != "offline"
-                         or t["function"]["name"] != "fetch_url"]
+                         if (mode != "offline"
+                             or t["function"]["name"] != "fetch_url")
+                         and (has_library
+                              or t["function"]["name"] != "search_library")]
+        if has_library:
+            self.log(f"library index active: {cfg['library_db']}")
         while True:
             if self.stop_flag.is_set():
                 return None

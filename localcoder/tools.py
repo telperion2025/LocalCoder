@@ -7,6 +7,7 @@ import urllib.parse
 import urllib.request
 
 from .channels import _run
+from .library import index_ok, search_library
 
 TOOLS_SPEC = [
     {"type": "function", "function": {
@@ -60,6 +61,20 @@ TOOLS_SPEC = [
         "parameters": {"type": "object", "properties": {
             "url": {"type": "string"}},
             "required": ["url"]}}},
+    {"type": "function", "function": {
+        "name": "search_library",
+        "description": "Search the local indexed library of coding "
+                       "books, technical specifications and code "
+                       "examples. Returns the best-matching passages "
+                       "with provenance. Use it when the brief needs "
+                       "knowledge you are unsure of; cite the book in "
+                       "comments when you rely on a passage.",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string",
+                      "description": "keywords; FTS5 syntax not needed"},
+            "k": {"type": "integer",
+                  "description": "max passages, default 4"}},
+            "required": ["query"]}}},
 ]
 
 # Substring denylist for run_command when network_mode is not "open".
@@ -120,6 +135,15 @@ def tool_execute(*, ws, cfg, name, args):
     (the twice-made fixture mistake of 2026-12). Never raises; failures
     are returned as ERROR: text so the model can read and react."""
     try:
+        if name == "search_library":
+            db = cfg.get("library_db", "")
+            if not index_ok(db):
+                return ("ERROR: no library index is built — ask the "
+                        "operator to build one (Library field + Build "
+                        "index button).")
+            k = args.get("k") or cfg.get("library_top_k", 4)
+            result = search_library(db, args["query"], int(k))
+            return _clip(result)
         if name == "fetch_url":
             if cfg.get("network_mode", "offline") == "offline":
                 return ("ERROR: this run is offline; fetch_url is not "

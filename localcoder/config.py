@@ -4,7 +4,7 @@ import os
 import sys
 
 APP_NAME = "LocalCoder"
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 
 # --------------------------------------------------------------------------
 # Config
@@ -37,6 +37,10 @@ DEFAULT_CONFIG = {
     #   "open": no restrictions (power user; audit the transcript).
     "network_mode": "offline",
     "fetch_allowlist": "",          # comma-separated domains, "" = allow all
+    # --- library retrieval (v0.4) ---
+    "library_dir": "",              # corpus of books/specs/examples to index
+    "library_db": os.path.expanduser("~/.localcoder-library.db"),
+    "library_top_k": 4,             # passages per search_library call
 }
 
 

@@ -1,0 +1,171 @@
+"""Library retrieval: a local FTS5 index over a corpus of coding books,
+technical specifications, and source examples.
+
+Doctrine: retrieval is a shelf, not context. The model consults it
+through the audited search_library tool; every passage it sees carries
+provenance (book, path, chunk). Indexing is local-only; no network, no
+embeddings, no third-party packages (pypdf optional for PDFs, EPUBs
+read natively as zip+xhtml).
+"""
+import os
+import re
+import sqlite3
+import zipfile
+
+from .docs import _strip_html
+
+CHUNK_CHARS = 1200
+CHUNK_OVERLAP = 200
+SUPPORTED = (".txt", ".md", ".py", ".csv", ".json", ".htm", ".html",
+             ".pdf", ".epub")
+
+
+def _extract_pdf(path):
+    try:
+        from pypdf import PdfReader  # optional dependency
+    except ImportError:
+        return None, ("PDF indexing needs the pypdf package: "
+                      "pip install pypdf (or convert to txt)")
+    try:
+        reader = PdfReader(path)
+        pages = [(p.extract_text() or "") for p in reader.pages]
+        return "\n\n".join(pages), None
+    except Exception as exc:
+        return None, f"cannot parse {path}: {exc}"
+
+
+def _extract_epub(path):
+    """EPUB is a zip of xhtml files; read them natively."""
+    try:
+        parts = []
+        with zipfile.ZipFile(path) as zf:
+            for name in sorted(n for n in zf.namelist()
+                               if n.lower().endswith((".xhtml", ".html",
+                                                      ".htm"))):
+                raw = zf.read(name).decode("utf-8", errors="replace")
+                parts.append(_strip_html(raw))
+        return "\n\n".join(parts), None
+    except Exception as exc:
+        return None, f"cannot parse {path}: {exc}"
+
+
+def extract_text(path):
+    ext = os.path.splitext(path)[1].lower()
+    try:
+        if ext == ".pdf":
+            return _extract_pdf(path)
+        if ext == ".epub":
+            return _extract_epub(path)
+        if ext in (".htm", ".html"):
+            with open(path, "r", encoding="utf-8",
+                      errors="replace") as f:
+                return _strip_html(f.read()), None
+        with open(path, "r", encoding="utf-8",
+                  errors="replace") as f:
+            return f.read(), None
+    except OSError as exc:
+        return None, f"cannot read {path}: {exc}"
+
+
+def chunk_text(text):
+    """Overlapping character chunks with provenance offsets."""
+    step = max(1, CHUNK_CHARS - CHUNK_OVERLAP)
+    chunks = []
+    start = 0
+    while start < len(text):
+        piece = text[start:start + CHUNK_CHARS].strip()
+        if piece:
+            chunks.append((start, piece))
+        if start + CHUNK_CHARS >= len(text):
+            break
+        start += step
+    return chunks
+
+
+def index_ok(db_path):
+    """True if a usable FTS5 index exists at db_path."""
+    if not db_path or not os.path.exists(db_path):
+        return False
+    try:
+        db = sqlite3.connect(db_path)
+        db.execute("SELECT count(*) FROM chunks").fetchone()
+        db.close()
+        return True
+    except sqlite3.Error:
+        return False
+
+
+def build_index(corpus_dir, db_path, log_fn=None):
+    """(Re)build the FTS5 index over corpus_dir. Returns
+    (books_indexed, chunks_indexed, skipped) — every skip is reported."""
+    def log(msg):
+        if log_fn:
+            log_fn(msg)
+
+    if not os.path.isdir(corpus_dir):
+        return 0, 0, [f"not a directory: {corpus_dir}"]
+    db = sqlite3.connect(db_path)
+    db.execute("DROP TABLE IF EXISTS chunks")
+    db.execute("CREATE VIRTUAL TABLE chunks USING fts5("
+               "book, path, idx, offset, text)")
+    books, chunks, skipped = 0, 0, []
+    for dirpath, dirnames, filenames in os.walk(corpus_dir):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for fn in sorted(filenames):
+            if os.path.splitext(fn)[1].lower() not in SUPPORTED:
+                continue
+            full = os.path.join(dirpath, fn)
+            log(f"indexing {os.path.relpath(full, corpus_dir)}")
+            text, err = extract_text(full)
+            if err:
+                skipped.append(f"{fn}: {err}")
+                log(f"  SKIPPED — {err}")
+                continue
+            if not text.strip():
+                skipped.append(f"{fn}: no extractable text")
+                log("  SKIPPED — no extractable text")
+                continue
+            for i, (off, piece) in enumerate(chunk_text(text)):
+                db.execute("INSERT INTO chunks(book, path, idx, offset,"
+                           " text) VALUES (?, ?, ?, ?, ?)",
+                           (fn, full, i, off, piece))
+            books += 1
+            chunks += len(chunk_text(text))
+            log(f"  indexed ({len(chunk_text(text))} chunks)")
+    db.commit()
+    db.close()
+    return books, chunks, skipped
+
+
+_FTS_SAFE = re.compile(r'[":()\-*^]')
+
+
+def search_library(db_path, query, k=4):
+    """FTS5 keyword search with bm25 ranking. Returns formatted passages
+    with provenance, or a no-hit message the model can act on."""
+    if not index_ok(db_path):
+        return ("ERROR: no library index — ask the operator to build one "
+                "(Library field + Build index button).")
+    q = _FTS_SAFE.sub(" ", query).strip()
+    if not q:
+        return "ERROR: empty search query."
+    db = sqlite3.connect(db_path)
+    try:
+        rows = db.execute(
+            "SELECT book, path, idx, offset,"
+            " snippet(chunks, 4, '>>>', '<<<', ' … ', 14), bm25(chunks)"
+            " FROM chunks WHERE chunks MATCH ?"
+            " ORDER BY bm25(chunks) LIMIT ?",
+            (q, max(1, min(int(k), 12)))).fetchall()
+    except sqlite3.OperationalError as exc:
+        db.close()
+        return f"ERROR: search failed: {exc}"
+    db.close()
+    if not rows:
+        return (f"No library passages matched {q!r}. Try different "
+                "keywords or fewer of them.")
+    parts = [f"{len(rows)} passage(s) matched {q!r}:"]
+    for book, path, idx, off, snip, _score in rows:
+        parts.append(f"--- {book} (chunk {idx}, char {off},"
+                     f" {os.path.basename(path)}) ---\n{snip}")
+    return "\n\n".join(parts)

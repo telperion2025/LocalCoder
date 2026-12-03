@@ -391,16 +391,39 @@ def test_network_policy(cfg):
           "offline" in msgs[0]["content"])
 
 
+
+def test_docs_import(cfg):
+    """v0.3.1 latent bug guard: HTML import must not crash (the
+    modularisation once dropped docs.py's `import re`)."""
+    print("document import")
+    d = tempfile.mkdtemp(prefix="lcdocs-")
+    htm = os.path.join(d, "page.htm")
+    with open(htm, "w") as f:
+        f.write("<html><body><h1>Hello</h1><p>World   of   "
+                "spaces</p></body></html>")
+    text, err = h.read_document(htm, 6000)
+    check("docs:html-import-works",
+          err is None and "Hello" in text and "World" in text,
+          f"err={err} text={str(text)[:80]}")
+    txt = os.path.join(d, "note.txt")
+    with open(txt, "w") as f:
+        f.write("x" * 50)
+    text, err = h.read_document(txt, 10)
+    check("docs:budget-truncation", err is None and len(text) < 100
+          and "truncated" in text, str(err))
+
 def main():
     cfg = dict(h.DEFAULT_CONFIG)
     cfg["python_bin"] = sys.executable
     test_channels(cfg)
+    test_docs_import(cfg)
     test_tools(cfg)
     test_agent_loop(cfg)
     test_budget_refusal(cfg)
     test_malformed_tool_args(cfg)
     test_process_group_kill(cfg)
     test_network_policy(cfg)
+    test_library(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -408,6 +431,99 @@ def main():
     print("REGRESSION BATTERY GREEN")
     return 0
 
+
+
+
+# ---- v0.4 library fixtures ------------------------------------------------
+
+import zipfile  # noqa: E402
+
+
+def test_library(cfg):
+    print("library retrieval")
+    corpus = tempfile.mkdtemp(prefix="lclib-")
+    db = os.path.join(corpus, "test-index.db")
+
+    # a corpus of one coding book, one retro spec, one example file,
+    # and one DRM-free-style EPUB (zip of xhtml, read natively)
+    with open(os.path.join(corpus, "python-cookbook.txt"), "w") as f:
+        f.write("Chapter 7: functools.lru_cache memoizes functions "
+                "with a maxsize argument. Chapter 8: itertools.groupby "
+                "groups sorted iterators.\n" * 3)
+    with open(os.path.join(corpus, "z80-datasheet.txt"), "w") as f:
+        f.write("The Z80 instruction set includes LD, JP and EX. "
+                "Interrupt mode 1 vectors to address 0x38.\n" * 3)
+    with open(os.path.join(corpus, "quicksort_example.py"), "w") as f:
+        f.write("def quicksort(items):\n    if len(items) <= 1:\n"
+                "        return items\n    pivot = items[0]\n")
+    epub = os.path.join(corpus, "clean-code.epub")
+    with zipfile.ZipFile(epub, "w") as zf:
+        zf.writestr("chapter1.xhtml",
+                    "<html><body><p>Functions should be small. "
+                    "Do one thing per function.</p></body></html>")
+
+    books, chunks, skipped = h.build_index(corpus, db)
+    check("lib:index-built", books == 4 and chunks > 0,
+          f"books={books} chunks={chunks} skipped={skipped}")
+    check("lib:no-skips", not skipped, str(skipped))
+    check("lib:index-ok", h.index_ok(db))
+
+    r = h.search_library(db, "lru_cache maxsize")
+    check("lib:search-hits", "python-cookbook" in r and ">>>" in r, r[:120])
+    check("lib:provenance-in-result", "chunk" in r, r[:120])
+    r = h.search_library(db, "interrupt mode")
+    check("lib:retro-spec-hit", "Z80" in r or "z80" in r, r[:120])
+    r = h.search_library(db, "small function")
+    check("lib:epub-read-natively", "small" in r.lower(), r[:120])
+    r = h.search_library(db, "quicksort pivot")
+    check("lib:code-example-hit", "pivot" in r, r[:120])
+    r = h.search_library(db, "absolutely nothing matches this")
+    check("lib:no-hit-honest", "No library passages matched" in r, r[:120])
+
+    # tool wiring: search via tool_execute needs a real index
+    r = h.tool_execute(ws=corpus, cfg=dict(cfg, library_db=db),
+                       name="search_library",
+                       args={"query": "lru_cache"})
+    check("lib:tool-search", "python-cookbook" in r, r[:120])
+    r = h.tool_execute(ws=corpus, cfg=dict(cfg, library_db="/no/such/db"),
+                       name="search_library",
+                       args={"query": "lru_cache"})
+    check("lib:tool-no-index-named-error",
+          r.startswith("ERROR") and "library index" in r, r)
+    check("lib:no-index-when-absent",
+          not h.index_ok(os.path.join(corpus, "missing.db")))
+
+    # agent run with an index must be offered search_library and see
+    # the LIBRARY clause; without one, neither.
+    cfg_lib = dict(cfg, agent_mode=True, library_db=db,
+                   runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+                   agent_max_tool_calls=4, round_cap=2)
+    msgs = h.build_messages(cfg_lib, "b", "", 1, [])
+    check("lib:clause-in-prompt", "search_library" in msgs[0]["content"])
+    offered = []
+    seq = [
+        {"content": "", "usage": {"prompt_tokens": 5,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t1", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "program.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        {"content": "final", "usage": {"prompt_tokens": 5,
+                                       "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+    _logs, joined = _scripted_run(cfg_lib, seq, capture_tools=offered)
+    check("lib:tool-offered-with-index",
+          offered and all("search_library" in json.dumps(t)
+                          for t in offered if t), str(offered)[:200])
+    check("lib:run-clean-with-library",
+          "RUN CLEAN at round 1" in joined, joined[-300:])
+
+    cfg_nolib = dict(cfg_lib, library_db="/no/such/db")
+    msgs = h.build_messages(cfg_nolib, "b", "", 1, [])
+    check("lib:clause-absent-without-index",
+          "search_library" not in msgs[0]["content"])
 
 if __name__ == "__main__":
     sys.exit(main())

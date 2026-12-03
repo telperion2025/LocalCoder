@@ -71,6 +71,21 @@ def _network_clause(cfg):
             "few and justified.")
 
 
+def _library_clause(cfg):
+    if not cfg.get("agent_mode"):
+        return ""
+    from .library import index_ok
+    if not index_ok(cfg.get("library_db", "")):
+        return ""
+    return ("\n\nLIBRARY: a local indexed library of coding books, "
+            "technical specifications and code examples is available "
+            "through the search_library tool (keywords, returns "
+            "passages with provenance). Consult it before guessing at "
+            "an API, protocol or hardware detail, and name the source "
+            "book in a comment when a passage materially shapes the "
+            "program. Retrieval is local; it works in offline runs.")
+
+
 def build_messages(cfg, brief, doc_material, round_no, previous_errors):
     """Prompt economy: full brief + docs in round 1; thereafter the brief
     header + PREVIOUS ERRORS + prior code, to survive small context."""
@@ -90,7 +105,8 @@ def build_messages(cfg, brief, doc_material, round_no, previous_errors):
          "content": (SYSTEM_PROMPT.format(
              self_test_arg=cfg["self_test_arg"])
              + (AGENT_PROMPT_ADDENDUM if cfg.get("agent_mode") else "")
-             + (_network_clause(cfg) if cfg.get("agent_mode") else ""))},
+             + (_network_clause(cfg) if cfg.get("agent_mode") else "")
+             + _library_clause(cfg))},
         {"role": "user", "content": user},
     ]
 

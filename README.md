@@ -78,7 +78,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 48-check regression battery: channel fixtures (clean, honest-fail,
+A 66-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -113,6 +113,22 @@ The GUI's "Import document" button imports .txt/.md/.json/.htm/.html/
 .csv/.py/.pdf files into the prompt (with token budgets per file),
 plain code files by full text.
 
+## Library retrieval (v0.4)
+
+Point the GUI's Library field at a folder of DRM-free coding books,
+old technical specifications, and retro-coding examples, then click
+Build index. Formats: .txt .md .py .csv .json .htm .html .epub
+(natively, as zip+xhtml) and .pdf (needs `pip install pypdf`).
+Everything indexes locally into an SQLite FTS5 database
+(`~/.localcoder-library.db`) — keyword search, bm25-ranked, provenance
+(book, chunk, offset) on every passage.
+
+In agent mode the model gets a `search_library` tool: audited like
+every other tool, budget-counted, offline-safe (retrieval is local).
+The system prompt tells it to consult the library before guessing at
+an API, protocol or hardware detail, and to name the source book in a
+comment when a passage shapes the program.
+
 ## Layout
 
 ```
@@ -124,6 +140,7 @@ localcoder/
   tools.py                 agent tools: bounded, workspace-confined
   prompts.py               the contract, agent addendum, network clause
   channels.py              lint + self-test channels, bounded subprocess
+  library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
 tests/run_tests.py         48-check regression battery (headless)
@@ -136,4 +153,4 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.3.1 (modularised).
+its own project home. Version: v0.4.0 (library retrieval).

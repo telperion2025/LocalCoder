@@ -1,6 +1,7 @@
 """Document import for the prompt (txt/md/json/htm/csv/py/pdf)."""
 import json
 import os
+import re
 from html.parser import HTMLParser
 
 class _HTMLText(HTMLParser):

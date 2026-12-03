@@ -2,11 +2,14 @@
 import os
 import queue
 import sys
+import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from .config import APP_NAME, APP_VERSION, load_config
 from .docs import read_document
+from .library import build_index, index_ok
 from .runner import HarnessRun
 from .transport import check_identity
 
@@ -26,6 +29,8 @@ class HarnessUI:
         self._build_toolbar()
         self._build_panes()
         self._build_statusbar()
+        if index_ok(self.cfg["library_db"]):
+            self.var_library_status.set("index ready")
         self.root.after(100, self._drain_queue)
 
     # -- toolbar & config ------------------------------------------------
@@ -95,6 +100,20 @@ class HarnessUI:
                             "all; applies to fetch mode)"
                   ).grid(row=1, column=9, columnspan=4, sticky="w")
 
+        # Row 2: library retrieval (v0.4)
+        ttk.Label(bar, text="Library:").grid(row=2, column=0,
+                                            padx=(0, 3), sticky="w")
+        self.var_library_dir = tk.StringVar(
+            value=self.cfg.get("library_dir", ""))
+        ttk.Entry(bar, textvariable=self.var_library_dir, width=40).grid(
+            row=2, column=1, columnspan=6, sticky="w", padx=(0, 8))
+        self.btn_index = ttk.Button(bar, text="Build index",
+                                    command=self.on_build_index)
+        self.btn_index.grid(row=2, column=7, padx=(0, 8), sticky="w")
+        self.var_library_status = tk.StringVar(value="")
+        ttk.Label(bar, textvariable=self.var_library_status).grid(
+            row=2, column=8, columnspan=5, sticky="w")
+
     # -- main panes --------------------------------------------------------
     def _build_panes(self):
         panes = ttk.Panedwindow(self.root, orient=tk.HORIZONTAL)
@@ -141,6 +160,55 @@ class HarnessUI:
         ttk.Label(bar, textvariable=self.var_status).grid(row=0, column=0)
 
     # -- event handlers ---------------------------------------------------
+    def on_build_index(self):
+        """Index the library corpus in a background thread; progress
+        lines flow through the same ui_queue as run logs."""
+        self._collect_cfg()
+        cfg = dict(self.cfg)
+        if not cfg["library_dir"]:
+            self.log_line("INDEX SKIPPED — set the Library field to a "
+                          "folder of books/specs first.")
+            return
+        if getattr(self, "indexer", None) and self.indexer.is_alive():
+            return
+        if index_ok(cfg["library_db"]):
+            self.log_line("rebuilding library index over "
+                          + cfg["library_dir"])
+        else:
+            self.log_line("building library index over "
+                          + cfg["library_dir"])
+        self.btn_index.config(state=tk.DISABLED)
+        self.var_library_status.set("indexing…")
+
+        def stamp(msg):
+            return "[" + time.strftime("%H:%M:%S") + "] " + msg
+
+        def work():
+            try:
+                books, chunks, skipped = build_index(
+                    cfg["library_dir"], cfg["library_db"],
+                    log_fn=lambda m: self.ui_queue.put(stamp(m)))
+                msg = (f"index built: {books} book(s), {chunks} chunks"
+                       + (f", {len(skipped)} skipped (see log)"
+                          if skipped else ""))
+                self.ui_queue.put(stamp(msg))
+
+                def finish():
+                    self.var_library_status.set(
+                        f"{books} books / {chunks} chunks")
+                    self.btn_index.config(state=tk.NORMAL)
+                self.root.after(0, finish)
+            except Exception as exc:
+                self.ui_queue.put(stamp(f"INDEX FAILED: {exc!r}"))
+
+                def reenable():
+                    self.var_library_status.set("index failed")
+                    self.btn_index.config(state=tk.NORMAL)
+                self.root.after(0, reenable)
+
+        self.indexer = threading.Thread(target=work, daemon=True)
+        self.indexer.start()
+
     def on_check(self):
         self._collect_cfg()
         cfg = dict(self.cfg)
@@ -189,6 +257,7 @@ class HarnessUI:
         self.cfg["agent_mode"] = bool(self.var_agent.get())
         self.cfg["network_mode"] = self.var_network.get()
         self.cfg["fetch_allowlist"] = self.var_allowlist.get().strip()
+        self.cfg["library_dir"] = self.var_library_dir.get().strip()
         self.cfg["self_test_timeout_s"] = to_int(self.var_timeout, 120)
         try:
             self.cfg["temperature"] = float(self.var_temp.get())
