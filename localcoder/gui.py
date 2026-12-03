@@ -7,7 +7,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-from .config import APP_NAME, APP_VERSION, load_config
+from .config import (APP_NAME, APP_VERSION, load_config, save_config)
 from .docs import read_document
 from .library import build_index, index_ok
 from .runner import HarnessRun

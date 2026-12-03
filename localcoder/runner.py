@@ -83,6 +83,7 @@ class HarnessRun(threading.Thread):
         warn = int(cfg["ctx_warning_tokens"])
         warned = False
         calls = 0
+        refusals = 0  # consecutive post-budget refusals; spam aborts the phase
         transcript = list(messages)
         # Tools on offer depend on the network policy and the library:
         # offline runs never see fetch_url; search_library appears only
@@ -127,21 +128,49 @@ class HarnessRun(threading.Thread):
                 self.log(f"WARNING: agent transcript already {in_tok} "
                          f"tokens (> {warn}); keep tool outputs short.")
             if tool_calls:
+                # Container sanity (2026-12-04 review, cycle 3): a
+                # hostile or buggy server can return tool_calls as a
+                # string or dict; iterating that raised AttributeError
+                # and killed the run. Non-dict ITEMS are named errors
+                # the model can react to, per the v0.4.3 doctrine.
+                if not isinstance(tool_calls, list):
+                    self.log("agent: MALFORMED tool_calls container "
+                             f"({type(tool_calls).__name__}, not a "
+                             "list) — ignored; treat the text reply "
+                             "as final.")
+                    tool_calls = []
+            if tool_calls:
                 if tools is None:
                     # Budget exhausted: refuse execution loudly, do not
-                    # run hallucinated tool calls past the budget.
+                    # run hallucinated tool calls past the budget. A
+                    # model that keeps calling tools anyway is spammed
+                    # tokens into a growing transcript for the rest of
+                    # the phase; three consecutive refusals abort with
+                    # a named error instead (2026-12-04 review, cycle 1).
+                    refusals += 1
                     self.log("agent: tool call REFUSED — tool budget "
                              "exhausted; a final answer is required.")
+                    if refusals >= 3:
+                        self.log(
+                            "AGENT PHASE ABORTED: the model made "
+                            f"{refusals} tool calls in a row after the "
+                            "budget was exhausted, each refused. It "
+                            "cannot converge to a final reply.")
+                        return None
                     transcript.append({"role": "assistant",
                                        "content": content or None,
                                        "tool_calls": tool_calls})
                     for tc in tool_calls:
                         transcript.append(
-                            {"role": "tool", "tool_call_id": tc["id"],
+                            {"role": "tool",
+                             "tool_call_id":
+                             (tc.get("id") if isinstance(tc, dict)
+                              else None) or f"malformed-{calls}",
                              "content": "ERROR: the tool budget is "
                              "exhausted; tools are no longer available. "
                              "Reply with your final answer now."})
                     continue
+                refusals = 0
                 self.log(f"agent: {len(tool_calls)} tool call(s) "
                          f"({in_tok} in / {out_tok} out tokens)")
                 transcript.append({"role": "assistant",
@@ -153,6 +182,16 @@ class HarnessRun(threading.Thread):
                     # missing names or missing ids. A malformed call is
                     # a named ERROR the model can react to — never a
                     # HARNESS ERROR that kills the whole run.
+                    if not isinstance(tc, dict):
+                        result = ("ERROR: tool call is not an object "
+                                  f"(got {type(tc).__name__}); call a "
+                                  "tool from the offered list by name.")
+                        transcript.append(
+                            {"role": "tool",
+                             "tool_call_id": f"malformed-{calls}",
+                             "content": result})
+                        calls += 1
+                        continue
                     cid = tc.get("id") or f"malformed-{calls}"
                     fn = (tc.get("function") or {})
                     fname = fn.get("name")
@@ -308,6 +347,15 @@ class HarnessRun(threading.Thread):
                                content or "(no content in reply)")
                     continue
 
+            # STOP must be honored promptly: a stop requested during
+            # generation used to be ignored until the top of the NEXT
+            # round, so the run kept verifying and could even declare
+            # RUN CLEAN after the user pressed Stop (2026-12-04 review,
+            # cycle 7).
+            if self.stop_flag.is_set():
+                self.log("STOP requested — run terminated before "
+                         "verification of this round.")
+                return
             artifact = os.path.join(run_dir, f"round-{round_no}.py")
             self.write(f"round-{round_no}.py", code)
 

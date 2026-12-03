@@ -429,6 +429,7 @@ def main():
     test_cycle12(cfg)
     test_cycle3(cfg)
     test_round3(cfg)
+    test_cycle4(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -897,6 +898,193 @@ def test_round3(cfg):
                            args={"command": cmd})
         check(f"r3:offline-still-runs {cmd.split()[0]}",
               not r.startswith("ERROR"), r[:60])
+
+
+def test_cycle4(cfg):
+    """Fourth-review fixes (2026-12-04)."""
+    print("fourth review fixes")
+
+    # -- cycle 1: post-budget refusal spam aborts with a named error ---
+    seq = {"n": 0}
+
+    def spam_chat(cfg, messages, timeout_s, tools=None):
+        seq["n"] += 1
+        return ("t", {"prompt_tokens": 1, "completion_tokens": 1},
+                [{"id": f"c{seq['n']}",
+                  "function": {"name": "list_files",
+                               "arguments": "{}"}}])
+
+    logs = []
+    rcfg = dict(cfg, agent_mode=True, agent_phase_timeout_s=20,
+                agent_max_tool_calls=2, chat_timeout_s=300,
+                ctx_warning_tokens=99999, network_mode="offline",
+                library_db="")
+    with tempfile.TemporaryDirectory(prefix="lc4a-") as rd:
+        runner = h.HarnessRun(rcfg, "brief", "", logs.append,
+                              lambda: None)
+        runner.run_dir = rd
+        runner.ws_dir = rd
+        old_chat = h.transport.chat
+        h.transport.chat = spam_chat
+        try:
+            out = runner._agent_phase(
+                rcfg, [{"role": "user", "content": "brief"}])
+        finally:
+            h.transport.chat = old_chat
+        check("c4:spam-aborts-phase", out is None
+              and any("ABORTED" in l for l in logs),
+              logs[-1][:80] if logs else "(no logs)")
+        check("c4:spam-bounded-calls", seq["n"] <= 6,
+              f"{seq['n']} chat calls for budget 2 + 3 refusals")
+
+    # a tool call missing its id after budget exhaustion must not crash
+    def noid_chat(cfg, messages, timeout_s, tools=None):
+        return ("t", {"prompt_tokens": 1, "completion_tokens": 1},
+                [{"function": {"name": "list_files",
+                               "arguments": "{}"}}])
+
+    logs = []
+    with tempfile.TemporaryDirectory(prefix="lc4b-") as rd:
+        runner = h.HarnessRun(rcfg, "brief", "", logs.append,
+                              lambda: None)
+        runner.run_dir = rd
+        runner.ws_dir = rd
+        h.transport.chat = noid_chat
+        try:
+            out = runner._agent_phase(
+                rcfg, [{"role": "user", "content": "brief"}])
+        finally:
+            h.transport.chat = old_chat
+        check("c4:noid-postbudget-no-crash", out is None
+              and not any("HARNESS ERROR" in l for l in logs),
+              logs[-1][:80] if logs else "(no logs)")
+
+    # -- cycle 1: empty code block is no code, not a whitespace artifact
+    from localcoder.prompts import extract_code_block, build_messages
+    check("c4:empty-block-none",
+          extract_code_block("```python\n```") is None)
+    check("c4:blank-block-none",
+          extract_code_block("```python\n   \n\t\n```") is None)
+    check("c4:real-block-still-extracts",
+          extract_code_block("```python\nprint(1)\n```")
+          == "print(1)\n")
+
+    # -- cycle 1: no dangling PREVIOUS ERRORS header on empty errors
+    pcfg = dict(cfg, agent_mode=False, network_mode="offline")
+    m = build_messages(pcfg, "b", "", 2, [])
+    check("c4:empty-errors-named",
+          "(none recorded)" in m[1]["content"]
+          and "PREVIOUS ERRORS" in m[1]["content"], m[1]["content"][-50:])
+
+    # -- cycle 2: gui.py import coverage (no tkinter in the test
+    #    sandbox; a missing import is a NameError tkinter swallows, so
+    #    Run/Check/Index silently no-op on the real desktop)
+    import ast
+    import re as _re
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "..", "localcoder", "gui.py"),
+              encoding="utf-8") as f:
+        src = f.read()
+    tree = ast.parse(src)
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            imported |= {a.asname or a.name for a in node.names}
+        elif isinstance(node, ast.Import):
+            imported |= {(a.asname or a.name).split(".")[0]
+                         for a in node.names}
+    called = set(_re.findall(r"\b([a-z_][a-z0-9_]*)\s*\(", src))
+    local_defs = {n.name for n in tree.body
+                  if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+    builtins_names = set(dir(__builtins__)) | {"print"}
+    known = (imported | local_defs | builtins_names
+             | {"get", "strip", "join", "sum", "len", "int", "float",
+                "str", "bool", "sorted", "startswith", "basename",
+                "split", "replace", "endswith", "grid", "config",
+                "insert", "see", "after", "set", "mainloop"})
+    unresolved = sorted(c for c in called
+                        if c not in known
+                        and not c.startswith("_"))
+    # only module-level names matter: filter to the ones we know the
+    # sibling modules export
+    sibling_exports = {"save_config", "load_config", "build_index",
+                       "index_ok", "read_document", "check_identity",
+                       "HarnessRun", "APP_NAME", "APP_VERSION"}
+    missing = sorted(c for c in unresolved if c in sibling_exports)
+    check("c4:gui-import-coverage", not missing,
+          f"gui.py calls but never imports: {missing}")
+
+    # -- cycle 2: build_index still counts chunks correctly after the
+    #    de-duplication (one chunk_text pass per book)
+    with tempfile.TemporaryDirectory(prefix="lc4c-") as cd:
+        with open(os.path.join(cd, "book.txt"), "w") as f:
+            f.write("alpha beta gamma\n" * 300)  # ~4200 chars
+        with tempfile.TemporaryDirectory(prefix="lc4d-") as dd:
+            dbp = os.path.join(dd, "lib.db")
+            books, chunks, skipped = h.build_index(cd, dbp)
+            check("c4:index-counts", books == 1 and chunks > 0
+                  and not skipped, f"{books}/{chunks}/{skipped}")
+            got = h.search_library(dbp, "alpha beta", 2)
+            check("c4:search-after-rebuild",
+                  "passage(s) matched" in got, got[:60])
+
+    # -- cycle 3: malformed tool_calls containers must be named, not
+    #    crash the run (string, dict, list-of-strings through budget
+    #    exhaustion into the refusal branch)
+    def hostile_chat(kind):
+        def chat(cfg, messages, timeout_s, tools=None):
+            if kind == "str":
+                return ("x", {}, "list_files")
+            if kind == "dict":
+                return ("x", {}, {"id": 1})
+            return ("x", {}, ["a", "b"])  # str items, spams past budget
+        return chat
+
+    for kind in ("str", "dict", "items"):
+        logs = []
+        with tempfile.TemporaryDirectory(prefix=f"lc4e-{kind}-") as rd:
+            runner = h.HarnessRun(rcfg, "brief", "", logs.append,
+                                  lambda: None)
+            runner.run_dir = rd
+            runner.ws_dir = rd
+            h.transport.chat = hostile_chat(kind)
+            try:
+                out = runner._agent_phase(
+                    rcfg, [{"role": "user", "content": "brief"}])
+            finally:
+                h.transport.chat = old_chat
+            check(f"c4:hostile-toolcalls-{kind}",
+                  not any("HARNESS ERROR" in l for l in logs),
+                  (logs[-1][:80] if logs else "(no logs)"))
+
+    # -- cycle 7: STOP during generation must not still reach RUN CLEAN
+    def stop_chat(cfg, messages, timeout_s, tools=None):
+        stopref["r"].stop()
+        return ("```python\nprint('PASS t1')\n"
+                "print('PASS=1 | FAIL=0')\n```",
+                {"prompt_tokens": 1, "completion_tokens": 1}, [])
+
+    logs = []
+    stopref = {}
+    with tempfile.TemporaryDirectory(prefix="lc4f-") as rd:
+        scfg = dict(rcfg, agent_mode=False, round_cap=5,
+                    runs_dir=rd, python_bin=cfg["python_bin"],
+                    self_test_timeout_s=10, chat_timeout_s=30,
+                    lint_timeout_s=20)
+        h.transport.chat = stop_chat
+        old_ident = h.transport.check_identity
+        h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+        try:
+            r = h.HarnessRun(scfg, "brief", "", logs.append, lambda: None)
+            stopref["r"] = r
+            r.run()
+        finally:
+            h.transport.chat = old_chat
+            h.transport.check_identity = old_ident
+        check("c4:stop-honored-before-verify",
+              not any("RUN CLEAN" in l for l in logs)
+              and any("STOP requested" in l for l in logs),
+              logs[-1][:80] if logs else "(no logs)")
 
 
 if __name__ == "__main__":

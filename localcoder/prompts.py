@@ -55,13 +55,16 @@ def extract_code_block(text):
     fence = re.search(
         r"```+(?:[A-Za-z][\w.+-]*)?[ \t\r]*\n(.*?)```+",
         text, re.IGNORECASE | re.DOTALL)
-    if fence:
+    if fence and fence.group(1).strip():
         return fence.group(1).strip() + "\n"
     fence = re.search(
         r"```(?:python|py)[ \t]+([^\n]+)\n(.*?)```+",
         text, re.IGNORECASE | re.DOTALL)
     if fence:
-        return (fence.group(1) + "\n" + fence.group(2)).strip() + "\n"
+        block = (fence.group(1) + "\n" + fence.group(2)).strip()
+        # an empty ```python block is no code at all: return None so
+        # the runner re-rounds instead of linting a whitespace artifact
+        return block + "\n" if block else None
     return None
 
 
@@ -109,10 +112,12 @@ def build_messages(cfg, brief, doc_material, round_no, previous_errors):
     if round_no == 1:
         user = "\n\n".join(parts)
     else:
+        errs = ("\n".join(previous_errors) if previous_errors
+                else "(none recorded)")
         user = (f"{parts[0]}\n\n(Task continues after defects; "
                 f"reference documents omitted to save context.)\n\n"
                 f"PREVIOUS ERRORS (from round {round_no - 1}):\n"
-                + "\n".join(previous_errors))
+                + errs)
     return [
         {"role": "system",
          "content": (SYSTEM_PROMPT.format(

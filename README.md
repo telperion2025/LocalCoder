@@ -153,7 +153,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.4 (third review).
+its own project home. Version: v0.4.5 (fourth review).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -204,3 +204,29 @@ v0.4.4 (third full review):
   dropping the FTS table mid-run yanks the library out from under
   the agent.
 - The GUI names a failed config save instead of ignoring it.
+
+v0.4.5 (fourth full review):
+- CRITICAL: gui.py never imported save_config, so every Run / Check
+  server / Build index click raised NameError inside the tkinter
+  callback — tkinter swallows callback exceptions to stderr, which
+  made the Run button silently do nothing. The battery now statically
+  checks gui.py import coverage (no tkinter in the test sandbox).
+- A model that keeps calling tools after the budget is exhausted no
+  longer spams an ever-growing transcript until the wall-clock
+  deadline (55,000+ chat calls observed in a 6s probe): three
+  consecutive post-budget refusals abort the phase with a named error.
+- A tool call missing its id after budget exhaustion, non-dict
+  tool-call items, and a tool_calls container that is a string or
+  dict (hostile/buggy server) are all named errors; none crash the
+  run as HARNESS ERROR anymore.
+- An empty ```python block is treated as no code (re-round) instead
+  of a whitespace artifact that lints clean.
+- STOP is honored between generation and verification: a stop
+  during generation can no longer finish the round and declare RUN
+  CLEAN.
+- transport.chat coerces non-string content (dict/list/null from a
+  buggy server) to "" instead of leaking it into the runner.
+- build_index chunks each book once (was twice per book, pure CPU
+  waste) and no longer double-executes the FTS drop.
+- build_messages prints "(none recorded)" instead of a dangling
+  PREVIOUS ERRORS header when the errors list is empty.

@@ -116,7 +116,6 @@ def build_index(corpus_dir, db_path, log_fn=None):
         # API (2026-12-03 review, cycle 2)
         return 0, 0, [f"cannot open index db {db_path}: {exc}"]
     db.execute("DROP TABLE IF EXISTS chunks")
-    db.execute("DROP TABLE IF EXISTS chunks")
     db.execute("CREATE VIRTUAL TABLE chunks USING fts5("
                "book, path, idx, offset, text)")
     books, chunks, skipped = 0, 0, []
@@ -136,13 +135,14 @@ def build_index(corpus_dir, db_path, log_fn=None):
                 skipped.append(f"{fn}: no extractable text")
                 log("  SKIPPED — no extractable text")
                 continue
-            for i, (off, piece) in enumerate(chunk_text(text)):
+            pieces = chunk_text(text)
+            for i, (off, piece) in enumerate(pieces):
                 db.execute("INSERT INTO chunks(book, path, idx, offset,"
                            " text) VALUES (?, ?, ?, ?, ?)",
                            (fn, full, i, off, piece))
             books += 1
-            chunks += len(chunk_text(text))
-            log(f"  indexed ({len(chunk_text(text))} chunks)")
+            chunks += len(pieces)
+            log(f"  indexed ({len(pieces)} chunks)")
     db.commit()
     db.close()
     return books, chunks, skipped
