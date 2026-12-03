@@ -4,34 +4,75 @@ import os
 import re
 import signal
 import subprocess
+import threading
 
 def _run(cmd, timeout_s, kill_on_timeout=True, cwd=None):
     """Bounded subprocess run. Returns (exit_code, stdout+stderr, timed_out).
     Children run in their own session and the whole group is killed on
-    timeout, so backgrounded orphans cannot outlive the watchdog."""
+    timeout, so backgrounded orphans cannot outlive the watchdog.
+
+    Output is drained by reader threads, not communicate(): communicate
+    waits for end-of-file on the pipes, and a background child that
+    inherits the pipe holds it open forever — that made a finished
+    program look like a self-test timeout (the 2026-12-03 review, fix
+    7). With drain threads the verdict follows the main process, and a
+    program that exits normally is not named a hang even if it left an
+    orphan behind. A timeout now genuinely means the main program did
+    not terminate."""
     try:
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, stdin=subprocess.DEVNULL, cwd=cwd,
+            stdin=subprocess.DEVNULL, cwd=cwd,
             start_new_session=True)
-        try:
-            out, err = proc.communicate(timeout=timeout_s)
-            return (proc.returncode, (out or "") + (err or ""), False)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                proc.kill()
-            out, err = proc.communicate()
-
-            def _dec(x):
-                if isinstance(x, bytes):
-                    return x.decode("utf-8", errors="replace")
-                return x or ""
-
-            return 124, _dec(out) + _dec(err), True
     except FileNotFoundError as exc:
         return 127, f"command not found: {exc}", False
+    chunks = {"out": [], "err": []}
+
+    def _drain(pipe, key):
+        # read1 returns as soon as ANY data is available; a plain
+        # read(N) blocks until N chars or end-of-file, and an orphan
+        # holding the pipe delays end-of-file past the join cutoff,
+        # losing already-written output.
+        try:
+            raw = getattr(pipe, "buffer", pipe)
+            while True:
+                piece = raw.read1(65536)
+                if not piece:
+                    break
+                chunks[key].append(
+                    piece.decode("utf-8", errors="replace")
+                    if isinstance(piece, bytes) else piece)
+        except Exception:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    threads = [threading.Thread(target=_drain, args=(proc.stdout, "out"),
+                               daemon=True),
+               threading.Thread(target=_drain, args=(proc.stderr, "err"),
+                               daemon=True)]
+    for t in threads:
+        t.start()
+    timed_out = False
+    try:
+        proc.wait(timeout=max(0.05, float(timeout_s)))
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            proc.kill()
+        proc.wait()
+    # Give the drain threads a moment to finish reading what was
+    # already written; if an orphan still holds the pipe, return with
+    # what we have rather than waiting for its end-of-file.
+    for t in threads:
+        t.join(1.0)
+    out = "".join(chunks["out"]) + "".join(chunks["err"])
+    return (124 if timed_out else proc.returncode), out, timed_out
 
 
 def channel_lint(path, cfg):

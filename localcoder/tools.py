@@ -200,12 +200,21 @@ def tool_execute(*, ws, cfg, name, args):
             p = _safe_path(ws, args["path"])
             with open(p, "r", encoding="utf-8", errors="replace") as f:
                 lines = f.read().splitlines()
-            off = int(args.get("offset") or 0)
-            lim = int(args.get("limit") or 500)
+            off = max(0, int(args.get("offset") or 0))
+            lim = max(0, int(args.get("limit") or 500))
             window = lines[off:off + lim]
-            return _clip("\n".join(
+            body = "\n".join(
                 f"{i + off + 1:5d}: {l}" for i, l in enumerate(window))
-                or "(empty file)")
+            if not body:
+                if not lines:
+                    body = "(empty file)"
+                elif lim == 0:
+                    body = "(limit 0: no lines requested)"
+                else:
+                    body = (f"(no lines in the requested window: offset "
+                            f"{off} is beyond the end of this "
+                            f"{len(lines)}-line file)")
+            return _clip(body)
         if name == "write_file":
             p = _safe_path(ws, args["path"])
             os.makedirs(os.path.dirname(p) or ws, exist_ok=True)
@@ -240,7 +249,8 @@ def tool_execute(*, ws, cfg, name, args):
                             f"commands are disabled in {mode} mode "
                             f"({hint}).")
             budget = int(cfg["agent_tool_timeout_s"])
-            timeout = min(int(args.get("timeout_s") or 20), budget)
+            timeout = max(1, min(int(args.get("timeout_s") or 20),
+                                 budget))
             code, out, timed_out = _run(["bash", "-c", args["command"]],
                                         timeout, cwd=ws)
             head = f"exit={code}" + (" — TIMED OUT after "

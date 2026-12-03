@@ -153,7 +153,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.1 (review fixes).
+its own project home. Version: v0.4.2 (review fixes 1-8).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -165,3 +165,19 @@ v0.4.1 (2026-12-03 review fixes):
 - fetch_url re-checks the domain allowlist at every redirect hop; an
   allowlisted page that redirects outside the allowlist is refused
   loudly (blank allowlist still allows all hops, as documented).
+
+v0.4.2 (fixes 4-8 of the same review):
+- read_file clamps negative offset/limit to 0 and names an empty
+  window honestly (limit 0 vs offset beyond end of file); no more
+  negative line numbers or silently dropped last lines.
+- run_command clamps negative timeout_s to >= 1s (no more
+  "TIMED OUT after -5s").
+- Document import clamps negative char budgets to 0 (a negative
+  budget once kept everything except the last N chars, mislabeled).
+- channels._run drains output with reader threads using read1, so a
+  background child holding the stdout pipe can no longer turn a
+  finished program into a false "SELF-TEST TIMED OUT". A timeout now
+  genuinely means the main program did not terminate.
+- extract_code_block accepts the fences small models actually write:
+  any-case language tags (```PYTHON), code on the fence line
+  (```python x = 1), and 3+-backtick fences.

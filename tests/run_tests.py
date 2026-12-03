@@ -425,6 +425,7 @@ def main():
     test_network_policy(cfg)
     test_library(cfg)
     test_v041_fixes(cfg)
+    test_v042_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -645,6 +646,86 @@ def test_v041_fixes(cfg):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+
+
+def test_v042_fixes(cfg):
+    """v0.4.2 fixes 4-8 from the 2026-12-03 review: read_file negative
+    offset/limit, run_command negative timeout, negative doc budgets,
+    no false self-test timeout when a background child holds the pipe,
+    and extraction of any-case / same-line / 3+-backtick fences."""
+    import subprocess
+
+    print("v0.4.2 fixes")
+    ws = tempfile.mkdtemp(prefix="lc42-")
+
+    # --- fix 4: read_file negative offset/limit, honest empty window --
+    big = os.path.join(ws, "big.txt")
+    with open(big, "w") as f:
+        f.write("\n".join(f"line{i}" for i in range(100)))
+    r = h.tool_execute(ws=ws, cfg=cfg, name="read_file",
+                       args={"path": "big.txt", "offset": -5})
+    check("fix4:neg-offset-clamped",
+          r.splitlines()[0].endswith("line0")
+          and not any(l.lstrip().startswith("-")
+                      for l in r.splitlines()), r[:80])
+    r = h.tool_execute(ws=ws, cfg=cfg, name="read_file",
+                       args={"path": "big.txt", "limit": -1})
+    check("fix4:neg-limit-honest", "limit 0" in r, r[:80])
+    r = h.tool_execute(ws=ws, cfg=cfg, name="read_file",
+                       args={"path": "big.txt", "offset": 500})
+    check("fix4:past-end-named", "beyond the end" in r, r[:80])
+    r = h.tool_execute(ws=ws, cfg=cfg, name="read_file",
+                       args={"path": "big.txt", "offset": 98, "limit": 10})
+    check("fix4:tail-window-reads", "99: line98" in r, r[:80])
+
+    # --- fix 5: run_command negative timeout clamped to >= 1s ---------
+    r = h.tool_execute(ws=ws, cfg=dict(cfg, agent_tool_timeout_s=5),
+                       name="run_command",
+                       args={"command": "echo hi", "timeout_s": -5})
+    check("fix5:neg-timeout-runs", "exit=0" in r and "hi" in r, r[:80])
+
+    # --- fix 6: read_document negative budget is 0, not keep-minus-N --
+    doc = os.path.join(ws, "big2.txt")
+    with open(doc, "w") as f:
+        f.write("z" * 500)
+    text, err = h.read_document(doc, -10)
+    check("fix6:neg-budget-is-zero",
+          err is None and text.count("z") == 0, text[:60])
+
+    # --- fix 7: a finished program with an orphan holding the pipe is
+    #     NOT a timeout; a real hang still is ---------------------------
+    orphan = os.path.join(ws, "orphan.py")
+    with open(orphan, "w") as f:
+        f.write("import subprocess\n"
+                "print('PASS one')\n"
+                "print('PASS=1 | FAIL=0')\n"
+                "subprocess.Popen(['sleep', '3'])\n")
+    verdict, _fb = h.channel_selftest(
+        orphan, dict(cfg, self_test_timeout_s=10))
+    check("fix7:orphan-pipe-not-timeout", verdict == "clean", verdict)
+    hang = os.path.join(ws, "hang.py")
+    with open(hang, "w") as f:
+        f.write("while True: pass\n")
+    verdict, _fb = h.channel_selftest(
+        hang, dict(cfg, self_test_timeout_s=3))
+    check("fix7:real-hang-still-timeout", verdict == "timeout", verdict)
+
+    # --- fix 8: fence variants all extract ----------------------------
+    cases = [
+        ("```PYTHON\nprint(5)\n```", "print(5)\n"),
+        ("```python print(4)\n```", "print(4)\n"),
+        ("```python x = 1\ny = 2\n```", "x = 1\ny = 2\n"),
+        ("````python\nx\n````", "x\n"),
+        ("```python\r\nprint(6)\r\n```", "print(6)\n"),
+    ]
+    for src, want in cases:
+        got = h.extract_code_block(src)
+        check(f"fix8:extracts {src.splitlines()[0][:16]!r}", got == want,
+              f"got {got!r}")
+    check("fix8:no-fence-still-none",
+          h.extract_code_block("no fences") is None)
 
 
 if __name__ == "__main__":

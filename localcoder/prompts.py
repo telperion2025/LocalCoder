@@ -45,10 +45,21 @@ AGENT_PROMPT_ADDENDUM = (
 
 
 def extract_code_block(text):
-    """Return the first fenced python code block, or None."""
-    fence = re.search(r"```(?:python|py)?\s*\n(.*?)```", text, re.DOTALL)
+    """Return the first fenced python code block, or None. Accepts
+    the ways small models actually write fences: any-case language
+    tags (```PYTHON), code starting on the fence line
+    (```python x = 1), and 3-or-more-backtick fences (the
+    2026-12-03 review, fix 8 — each miss cost a whole round)."""
+    fence = re.search(
+        r"```+(?:[A-Za-z][\w.+-]*)?[ \t\r]*\n(.*?)```+",
+        text, re.IGNORECASE | re.DOTALL)
     if fence:
         return fence.group(1).strip() + "\n"
+    fence = re.search(
+        r"```(?:python|py)[ \t]+([^\n]+)\n(.*?)```+",
+        text, re.IGNORECASE | re.DOTALL)
+    if fence:
+        return (fence.group(1) + "\n" + fence.group(2)).strip() + "\n"
     return None
 
 

@@ -77,6 +77,8 @@ def read_document(path, char_budget):
     except ValueError as exc:
         return None, f"cannot parse {path}: {exc}"
 
+    char_budget = max(0, int(char_budget))  # negative budgets once kept
+    # everything except the last N chars (2026-12-03 review, fix 6)
     truncated = False
     if len(text) > char_budget:
         text = text[:char_budget]
