@@ -153,7 +153,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.5 (fourth review).
+its own project home. Version: v0.4.6 (fifth review).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -230,3 +230,28 @@ v0.4.5 (fourth full review):
   waste) and no longer double-executes the FTS drop.
 - build_messages prints "(none recorded)" instead of a dangling
   PREVIOUS ERRORS header when the errors list is empty.
+
+v0.4.6 (fifth full review):
+- Stale-artifact guard: in agent mode a model that "fixed" the code
+  without ever editing program.py used to be silently re-verified
+  byte-identical for every remaining round. The run now names it in
+  the log AND in the next round's PREVIOUS ERRORS.
+- transport.chat normalizes the whole usage block (a list/str usage,
+  or string/bool/float token counts, used to crash the runner's
+  token-threshold comparisons).
+- Channel output is bounded: the self-test/run_command drain keeps a
+  2MB tail (verdict lines and the summary print last) and names the
+  clip, instead of accumulating unbounded output in RAM.
+- The library index builds in WAL mode: search_library no longer hits
+  "database is locked" for the duration of a long rebuild.
+- The GUI warns when Run starts while an index build is in progress
+  (the reverse of the v0.4.4 race guard); re-importing a document
+  replaces the old copy instead of doubling the context block; the
+  docs button says "Clear docs" so it cannot be mistaken for clearing
+  the brief.
+- harness.py names a missing tkinter plainly instead of a raw
+  ImportError traceback.
+- save_config catches non-serializable values (returns False; the GUI
+  names it) instead of crashing the callback.
+- The "crashed" verdict message now also names decorated verdict
+  lines (ANSI color codes) as a possible cause.

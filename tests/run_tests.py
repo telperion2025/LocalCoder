@@ -430,6 +430,7 @@ def main():
     test_cycle3(cfg)
     test_round3(cfg)
     test_cycle4(cfg)
+    test_cycle5(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -1085,6 +1086,110 @@ def test_cycle4(cfg):
               not any("RUN CLEAN" in l for l in logs)
               and any("STOP requested" in l for l in logs),
               logs[-1][:80] if logs else "(no logs)")
+
+
+def test_cycle5(cfg):
+    """Fifth-review fixes (2026-12-05)."""
+    print("fifth review fixes")
+
+    # -- cycle 1: hostile usage normalized at the transport boundary --
+    import localcoder.transport as T
+    for usage in ([1, 2], "lots", None, 5,
+                  {"prompt_tokens": "12", "completion_tokens": None},
+                  {"prompt_tokens": True}, {"prompt_tokens": 1.9}):
+        old = T.http_json
+        T.http_json = (lambda m, u, p, k, t, _u=usage:
+                       {"choices": [{"message": {"content": "hi"}}],
+                        "usage": _u})
+        try:
+            c, u, tc = T.chat({"endpoint": "x", "model": "m",
+                               "temperature": 0.2, "max_tokens": 5},
+                              [], 5)
+        finally:
+            T.http_json = old
+        check(f"c5:usage-normalized {type(usage).__name__}",
+              isinstance(u, dict)
+              and isinstance(u.get("prompt_tokens", 0), int)
+              and isinstance(u.get("completion_tokens", 0), int),
+              repr(u)[:60])
+
+    # -- cycle 1: stale program.py is named, not silently re-verified --
+    import json as _json
+    BAD = "print('no selftest guard')\nraise SystemExit(0)"
+    state = {"n": 0}
+
+    def stale_chat(cfg, messages, timeout_s, tools=None):
+        state["n"] += 1
+        if state["n"] == 1:
+            return ("", {"prompt_tokens": 1, "completion_tokens": 1},
+                    [{"id": "w", "function": {
+                        "name": "write_file",
+                        "arguments": _json.dumps(
+                            {"path": "program.py", "content": BAD})}}])
+        return ("I fixed it, re-verify.",
+                {"prompt_tokens": 1, "completion_tokens": 1}, [])
+
+    logs = []
+    old_chat = h.transport.chat
+    old_ident = h.transport.check_identity
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+    h.transport.chat = stale_chat
+    with tempfile.TemporaryDirectory(prefix="lc5a-") as rd:
+        scfg = dict(cfg, agent_mode=True, agent_max_tool_calls=6,
+                    round_cap=3, runs_dir=rd, chat_timeout_s=30,
+                    ctx_warning_tokens=99999, agent_phase_timeout_s=30)
+        try:
+            h.HarnessRun(scfg, "brief", "", logs.append,
+                         lambda: None).run()
+        finally:
+            h.transport.chat = old_chat
+            h.transport.check_identity = old_ident
+        check("c5:stale-artifact-named",
+              any("byte-identical" in l for l in logs),
+              (logs[-1][:80] if logs else "(no logs)"))
+
+    # -- cycle 4: WAL index + search while rebuilding --
+    with tempfile.TemporaryDirectory(prefix="lc5b-") as cd:
+        with open(os.path.join(cd, "book.txt"), "w") as f:
+            f.write("alpha beta\n" * 200)
+        with tempfile.TemporaryDirectory(prefix="lc5c-") as dd:
+            dbp = os.path.join(dd, "lib.db")
+            books, chunks, skipped = h.build_index(cd, dbp)
+            check("c5:wal-build", books == 1 and chunks > 0,
+                  f"{books}/{chunks}/{skipped}")
+            mode = None
+            try:
+                import sqlite3
+                mode = sqlite3.connect(dbp).execute(
+                    "PRAGMA journal_mode").fetchone()[0]
+            except Exception:
+                pass
+            check("c5:wal-mode", mode == "wal", repr(mode))
+            got = h.search_library(dbp, "alpha", 2)
+            check("c5:wal-search-works", "passage" in got, got[:50])
+
+    # -- cycle 6: bounded output with tail preserved --
+    code, out, to = h._run(
+        ["bash", "-c",
+         "yes | head -c 3000000"], 10)
+    check("c5:output-capped",
+          "clipped" in out and len(out) < 2_100_000,
+          f"len={len(out)}")
+    with tempfile.NamedTemporaryFile(
+            "w", suffix=".py", delete=False) as f:
+        f.write("import sys\n"
+                "for _ in range(60000): sys.stdout.write('x'*30 + chr(10))\n"
+                "print('PASS t1')\nprint('PASS=1 | FAIL=0')")
+        big = f.name
+    v, fb = h.channel_selftest(big, dict(
+        cfg, self_test_timeout_s=25))
+    os.unlink(big)
+    check("c5:tail-verdict-survives", v == "clean", f"{v} {fb[0][:50]}")
+
+    # -- cycle 7: non-serializable config save is False, not a crash --
+    from localcoder.config import save_config
+    saved = save_config({"endpoint": "x", "weird": {1, 2}})
+    check("c5:save-nonserializable-false", saved is False, repr(saved))
 
 
 if __name__ == "__main__":

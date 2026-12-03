@@ -128,7 +128,7 @@ class HarnessUI:
         docrow.grid(row=0, sticky="ew", pady=(4, 2))
         ttk.Button(docrow, text="Import document…",
                    command=self.on_import).grid(row=0, column=1, padx=3)
-        ttk.Button(docrow, text="Clear",
+        ttk.Button(docrow, text="Clear docs",
                    command=self.on_clear_docs).grid(row=0, column=2, padx=3)
         self.var_docs = tk.StringVar(value="(no documents imported)")
         ttk.Label(docrow, textvariable=self.var_docs).grid(
@@ -232,20 +232,28 @@ class HarnessUI:
         if not paths:
             return
         budget = self.cfg["doc_char_budget"]
-        added, skipped = [], []
+        added, skipped, replaced = [], [], []
         for p in paths:
             text, err = read_document(p, budget)
             if err:
                 skipped.append(f"{os.path.basename(p)}: {err}")
             else:
-                self.docs.append((os.path.basename(p), text))
+                name = os.path.basename(p)
+                # Re-importing the same file replaces, not duplicates:
+                # the old copy silently doubled the context block
+                # (2026-12-05 review, cycle 2).
+                if any(n == name for n, _ in self.docs):
+                    self.docs = [(n, t) for n, t in self.docs if n != name]
+                    replaced.append(name)
+                self.docs.append((name, text))
                 added.append(p)
         names = ", ".join(n for n, _ in self.docs) or "(none)"
         self.var_docs.set(f"docs: {names}")
         for s in skipped:
             self.log_line("IMPORT SKIPPED — " + s)
         if added:
-            self.log_line(f"imported {len(added)} document(s), "
+            note = (f", {len(replaced)} replaced" if replaced else "")
+            self.log_line(f"imported {len(added)} document(s){note}, "
                           f"total context block ≈ "
                           f"{sum(len(t) for _, t in self.docs)} chars")
 
@@ -284,6 +292,14 @@ class HarnessUI:
             return
         if self.run and self.run.is_alive():
             return
+        if getattr(self, "indexer", None) and self.indexer.is_alive():
+            # The reverse of the v0.4.4 guard: a run started while an
+            # index rebuild is in progress races the drop-and-recreate
+            # of the FTS table, so search_library calls can fail
+            # mid-run. Named loudly, not silently (2026-12-05 review).
+            self.log_line("WARNING: a library index build is still in "
+                          "progress; search_library may error until it "
+                          "finishes. Waiting is safer.")
         self._collect_cfg()
         doc_material = "\n".join(t for _, t in self.docs)
         self.run = HarnessRun(dict(self.cfg), brief, doc_material,

@@ -49,8 +49,20 @@ def chat(cfg, messages, timeout_s, tools=None):
     resp = http_json("POST", url, payload, cfg.get("api_key", ""),
                      timeout_s)
     msg = resp["choices"][0]["message"]
-    usage = resp.get("usage") or {}  # malformed/absent usage must not
-    # crash callers with AttributeError (2026-12-03 review, cycle 4)
+    # Malformed/absent usage must not crash callers (2026-12-03 review,
+    # cycle 4) — and neither must a usage that is a list/str, nor token
+    # counts that arrive as strings: the runner compares them with int
+    # thresholds (2026-12-05 review, cycle 1).
+    usage = resp.get("usage")
+    if not isinstance(usage, dict):
+        usage = {}
+    for _k in ("prompt_tokens", "completion_tokens"):
+        _v = usage.get(_k)
+        if not isinstance(_v, int) or isinstance(_v, bool):
+            try:
+                usage[_k] = int(_v)
+            except (TypeError, ValueError):
+                usage[_k] = 0
     content = msg.get("content")
     if not isinstance(content, str):
         # a server that returns content as a dict/list (or null) must

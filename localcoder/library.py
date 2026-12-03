@@ -115,6 +115,15 @@ def build_index(corpus_dir, db_path, log_fn=None):
         # reported skip, never a raised exception through the headless
         # API (2026-12-03 review, cycle 2)
         return 0, 0, [f"cannot open index db {db_path}: {exc}"]
+    # WAL: the build holds one write transaction until the final commit;
+    # in rollback-journal mode that blocks concurrent search_library
+    # reads for the whole build ("database is locked"). WAL lets the
+    # agent search the previous index while a rebuild runs
+    # (2026-12-05 review, cycle 4).
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.Error:
+        pass  # a db that cannot switch mode still builds as before
     db.execute("DROP TABLE IF EXISTS chunks")
     db.execute("CREATE VIRTUAL TABLE chunks USING fts5("
                "book, path, idx, offset, text)")

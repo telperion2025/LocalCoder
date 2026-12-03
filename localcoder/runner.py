@@ -275,6 +275,7 @@ class HarnessRun(threading.Thread):
 
         prior_code = None
         errors = []
+        last_code = None  # last artifact sent to verification
         rounds = int(cfg["round_cap"])
         agent_mode = bool(cfg.get("agent_mode"))
         if agent_mode:
@@ -301,6 +302,17 @@ class HarnessRun(threading.Thread):
                 if os.path.exists(prog):
                     with open(prog, "r", encoding="utf-8") as f:
                         code = f.read()
+                    # Silent stale-artifact guard (2026-12-05 review,
+                    # cycle 1): if the model finished the round without
+                    # touching program.py, the harness used to re-verify
+                    # the identical bytes and never say so — the model
+                    # believed it had fixed the code while every
+                    # remaining round re-tested the old file.
+                    if last_code is not None and code == last_code:
+                        self.log(
+                            "WARNING: program.py is byte-identical to "
+                            "the previous round's verified artifact — "
+                            "no edit reached the file this round.")
                 else:
                     code = extract_code_block(content)
                     if not code:
@@ -358,6 +370,9 @@ class HarnessRun(threading.Thread):
                 return
             artifact = os.path.join(run_dir, f"round-{round_no}.py")
             self.write(f"round-{round_no}.py", code)
+            stale = (agent_mode and last_code is not None
+                     and code == last_code)
+            last_code = code
 
             # Channel A: lint
             ok_lint, lint_msg = channel_lint(artifact, cfg)
@@ -375,6 +390,13 @@ class HarnessRun(threading.Thread):
                          f"round-{round_no}.py in {run_dir}")
                 return
             errors = feedback
+            if stale:
+                # name the stale artifact to the model directly: it
+                # did not actually edit the file it claimed to fix
+                errors = list(errors) + [
+                    "NOTE: your program.py is byte-identical to the "
+                    "previous round's failed artifact — no edit reached "
+                    "the file. Use write_file or edit_file to change it."]
 
         self.log(f"ROUND CAP REACHED ({rounds}) without a clean round. "
                  f"Last artifact: round-{round_no}.py in {run_dir}")

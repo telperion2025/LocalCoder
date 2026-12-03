@@ -6,6 +6,9 @@ import signal
 import subprocess
 import threading
 
+_OUT_CAP = 2_000_000  # bytes of combined output kept (tail preserved)
+
+
 def _run(cmd, timeout_s, kill_on_timeout=True, cwd=None):
     """Bounded subprocess run. Returns (exit_code, stdout+stderr, timed_out).
     Children run in their own session and the whole group is killed on
@@ -27,21 +30,34 @@ def _run(cmd, timeout_s, kill_on_timeout=True, cwd=None):
     except FileNotFoundError as exc:
         return 127, f"command not found: {exc}", False
     chunks = {"out": [], "err": []}
+    clipped = {"v": False}
 
     def _drain(pipe, key):
         # read1 returns as soon as ANY data is available; a plain
         # read(N) blocks until N chars or end-of-file, and an orphan
         # holding the pipe delays end-of-file past the join cutoff,
         # losing already-written output.
+        total = 0
         try:
             raw = getattr(pipe, "buffer", pipe)
             while True:
                 piece = raw.read1(65536)
                 if not piece:
                     break
-                chunks[key].append(
-                    piece.decode("utf-8", errors="replace")
-                    if isinstance(piece, bytes) else piece)
+                text = (piece.decode("utf-8", errors="replace")
+                        if isinstance(piece, bytes) else piece)
+                chunks[key].append(text)
+                total += len(text)
+                # Output was once accumulated unbounded: a program
+                # spewing ~100MB/s under its watchdog filled RAM before
+                # the verdict. Keep the TAIL — verdict lines and the
+                # summary line are printed last — and name the clip
+                # (2026-12-05 review, cycle 6).
+                if total > _OUT_CAP:
+                    joined = "".join(chunks[key])
+                    chunks[key] = [joined[-_OUT_CAP:]]
+                    total = len(chunks[key][0])
+                    clipped["v"] = True
         except Exception:
             pass
         finally:
@@ -72,6 +88,9 @@ def _run(cmd, timeout_s, kill_on_timeout=True, cwd=None):
     for t in threads:
         t.join(1.0)
     out = "".join(chunks["out"]) + "".join(chunks["err"])
+    if clipped["v"]:
+        out = ("...[earlier output clipped — the harness kept only the "
+               f"last {_OUT_CAP} bytes]\n" + out)
     return (124 if timed_out else proc.returncode), out, timed_out
 
 
@@ -150,7 +169,10 @@ def channel_selftest(path, cfg):
         verdict = "crashed"
         lines = [
             "SELF-TEST CRASHED — it produced no PASS and no FAIL lines. "
-            "It likely raised an exception before printing anything.",
+            "It likely raised an exception before printing anything, or "
+            "decorated its verdict lines so they no longer start with "
+            "plain 'PASS '/'FAIL ' (e.g. ANSI color codes). Print "
+            "verdict lines plain.",
             "--- program output / traceback ---",
             detail or "(no output at all)",
         ]
