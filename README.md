@@ -113,7 +113,27 @@ The GUI's "Import document" button imports .txt/.md/.json/.htm/.html/
 .csv/.py/.pdf files into the prompt (with token budgets per file),
 plain code files by full text.
 
+## Layout
+
+```
+harness.py                 launcher (python3 harness.py starts the GUI)
+localcoder/
+  config.py                identity, defaults, config persistence
+  docs.py                  document import (txt/md/json/htm/csv/py/pdf)
+  transport.py             HTTP transport to the model server
+  tools.py                 agent tools: bounded, workspace-confined
+  prompts.py               the contract, agent addendum, network clause
+  channels.py              lint + self-test channels, bounded subprocess
+  runner.py                HarnessRun: rounds, agent phase, pipeline
+  gui.py                   tkinter interface (only imported by the launcher)
+tests/run_tests.py         48-check regression battery (headless)
+```
+
+The package `__init__` re-exports the headless API and deliberately does
+not import tkinter, so tests and scripting run on machines with no
+display. The GUI is imported only by the launcher.
+
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.3.0 (network policy).
+its own project home. Version: v0.3.1 (modularised).
