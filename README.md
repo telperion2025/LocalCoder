@@ -80,7 +80,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 265-check regression battery: channel fixtures (clean, honest-fail,
+A 270-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -155,7 +155,7 @@ localcoder/
   library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
-tests/run_tests.py         265-check regression battery (headless)
+tests/run_tests.py         270-check regression battery (headless)
 .github/workflows/tests.yml CI: the battery on ubuntu + macOS runners
 ```
 
@@ -166,7 +166,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.19 (brief-named artifact target).
+its own project home. Version: v0.4.20 (bare-string seatbelt profile + agent preflight).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -436,6 +436,33 @@ v0.4.14 (Settings dialog + menubar):
   logs the clamp and still dies with the named phase-timeout message;
   each guard was mutation-tested (registry minus one key, handler
   rename, clamp-line removal — each a named FAIL).
+
+v0.4.20 (bare-string seatbelt profile + agent preflight):
+- Run 20261204-000204 exposed the real v0.4.17 bug: agent_sandbox ON,
+  every run_command failed exit=65 "sandbox-exec: string-set! argument
+  3 must be: character". A Zeus bisect against sandbox-exec pinned it:
+  profiles with the (subpath (string "...")) wrapper are rejected by
+  macOS 26 sandbox-exec; bare strings — (subpath "...") and
+  (literal "...") — compile and run. v0.4.17's -f profile-file fix was
+  correct in mechanism but the profile contents themselves were the
+  poison. The model behaved impeccably the whole time (clean artifact,
+  rational interpreter probing for its entire 12-call budget) — it was
+  the harness that shipped a seatbelt that could not run.
+- _sandbox_profile now emits the modern bare-string form.
+- New agent preflight: when agent_sandbox is on, _agent_phase first
+  executes the actual profile through sandbox-exec ("echo
+  preflight-ok"). If the seatbelt cannot run, the run is refused
+  loudly ("AGENT RUN REFUSED: ... Untick agent_sandbox in Settings to
+  run with the word denylist only, or fix sandbox-exec.") before the
+  model burns a single call. Doctrine: refuse, never a silent denylist
+  downgrade (the v0.4.15 missing-binary precedent).
+- Battery: 270 checks. The v0420 fixtures cover the bare-string
+  profile (static), the broken-sandbox refusal (a shim returning the
+  exact Zeus exit-65 error — refusal logged, no ROUND 2, no RUN CLEAN,
+  model never invoked), and the good path (preflight OK → RUN CLEAN at
+  round 1). Mutation-tested: reverting to the (string ...) wrapper
+  fails two checks by name; disabling the preflight gate fails the
+  refusal and good-path checks.
 
 v0.4.19 (brief-named artifact target):
 - The 20261203-224844 post-mortem (run artifacts) overturned the

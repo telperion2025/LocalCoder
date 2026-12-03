@@ -175,13 +175,48 @@ def _sandbox_profile(ws, network_mode):
     user has already accepted unrestricted network). Apple deprecates
     sandbox-exec but it still enforces on current macOS; the README
     says so honestly."""
+    # v0.4.20: BARE string arguments. macOS 26's sandbox-exec rejects
+    # the old (subpath (string "...")) wrapper with "string-set!:
+    # argument 3 must be: character" — Zeus bisect 2026-12-04 proved
+    # only the (string ...) form dies; p4/p6/p7/p8 all pass.
     rules = ["(version 1)", "(allow default)",
-             f'(allow file-write* (subpath (string "{ws}")))',
+             f'(allow file-write* (subpath "{ws}"))',
              '(allow file-write* (literal "/dev/null"))',
              '(deny file-write*)']
     if network_mode == "offline":
         rules.insert(2, "(deny network*)")
     return "\n".join(rules) + "\n"
+
+
+def _sandbox_preflight(ws, cfg):
+    """v0.4.20: prove the seatbelt can actually run BEFORE the agent
+    burns its budget against a broken one. On Zeus (2026-12-04) every
+    run_command failed exit=65 with the sandbox-exec string-set! error
+    and the model had no way to know the sandbox was the culprit — it
+    spent all 12 calls probing. Returns (True, "") or (False, reason)."""
+    binary = _find_sandbox_exec()
+    if not binary:
+        return False, "sandbox-exec not found"
+    profile = _sandbox_profile(os.path.abspath(ws),
+                               cfg.get("network_mode", "offline"))
+    pf = tempfile.NamedTemporaryFile("w", suffix=".sbpl",
+                                     delete=False)
+    try:
+        pf.write(profile)
+        pf.close()
+        code, out, timed_out = _run(
+            [binary, "-f", pf.name, "/bin/bash", "-c",
+             "echo preflight-ok"], 15, cwd=ws)
+    finally:
+        try:
+            os.unlink(pf.name)
+        except OSError:
+            pass
+    if timed_out:
+        return False, "sandbox-exec timed out after 15s"
+    if code != 0 or "preflight-ok" not in out:
+        return False, f"exit={code}: {out.strip()[-200:]}"
+    return True, ""
 
 
 def _run_sandboxed(ws, cfg, command, timeout):

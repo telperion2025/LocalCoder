@@ -24,7 +24,8 @@ from . import transport
 from .channels import channel_lint, channel_selftest
 from .library import index_ok
 from .prompts import build_messages, extract_code_block
-from .tools import TOOLS_SPEC, tool_execute
+from .tools import (TOOLS_SPEC, tool_execute,
+                   _sandbox_preflight)
 
 class HarnessRun(threading.Thread):
     def __init__(self, cfg, brief, docs, log_fn, done_fn):
@@ -192,6 +193,22 @@ class HarnessRun(threading.Thread):
         (final_content, transcript) or None if the phase was aborted."""
         deadline = time.time() + int(cfg["agent_phase_timeout_s"])
         budget = int(cfg["agent_max_tool_calls"])
+        # v0.4.20: if the OS sandbox is on, prove it RUNS before the
+        # model spends a single call on it. A broken seatbelt refused
+        # loudly beats twelve blind exit=65s the model cannot diagnose
+        # (Zeus 2026-12-04). Never a silent denylist downgrade.
+        if cfg.get("agent_sandbox"):
+            ok, why = _sandbox_preflight(self.ws_dir, cfg)
+            if not ok:
+                self.log(
+                    "AGENT RUN REFUSED: agent_sandbox is on but the "
+                    "OS sandbox cannot execute the profile ("
+                    f"{why}). Every sandboxed command would fail. "
+                    "Untick agent_sandbox in Settings to run with "
+                    "the word denylist only, or fix sandbox-exec.")
+                return None
+            self.log("agent sandbox preflight OK — run_command "
+                     "executes under the real seatbelt")
         warn = int(cfg["ctx_warning_tokens"])
         warned = False
         peak_in = 0  # v0.4.12: the phase's largest prompt, for the meter
