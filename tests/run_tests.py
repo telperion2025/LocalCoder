@@ -4,21 +4,23 @@
 Run from the repo root:  python3 tests/run_tests.py
 
 Covers the three verification channels (verdict-line anti-rigging,
-watchdogs, crash naming) and the v0.2 agent tool layer (workspace
-confinement, bounded commands, scripted end-to-end agent loop).
+watchdogs, crash naming), the agent tool layer (workspace confinement,
+bounded commands, budget refusal, scripted end-to-end agent loop), and
+the v0.3 network policy (denylist, fetch_url allowlist, offline
+hallucination guard).
 """
 import json
 import os
-import time  # noqa: F401
 import sys
 import tempfile
+import time
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
-import types
-
+# Import harness without needing a display for tkinter.
 for _name in ("tkinter", "tkinter.ttk", "tkinter.scrolledtext",
               "tkinter.filedialog", "tkinter.messagebox"):
     sys.modules.setdefault(_name, types.ModuleType(_name))
@@ -97,33 +99,45 @@ def test_channels(cfg):
 def test_tools(cfg):
     print("agent tools")
     ws = tempfile.mkdtemp(prefix="lcws-")
-    r = h.tool_execute(ws, cfg, "write_file",
-                       {"path": "sub/a.txt", "content": "hello\nworld\n"})
+    r = h.tool_execute(ws=ws, cfg=cfg, name="write_file",
+                       args={"path": "sub/a.txt",
+                             "content": "hello\nworld\n"})
     check("tool:write", r.startswith("wrote"), r)
-    r = h.tool_execute(ws, cfg, "read_file", {"path": "sub/a.txt"})
+    r = h.tool_execute(ws=ws, cfg=cfg, name="read_file",
+                       args={"path": "sub/a.txt"})
     check("tool:read-numbered", "  1: hello" in r and "  2: world" in r, r)
-    r = h.tool_execute(ws, cfg, "edit_file",
-                       {"path": "sub/a.txt", "old_string": "world",
-                        "new_string": "tools"})
+    r = h.tool_execute(ws=ws, cfg=cfg, name="edit_file",
+                       args={"path": "sub/a.txt", "old_string": "world",
+                             "new_string": "tools"})
     check("tool:edit", r.startswith("edited"), r)
-    r = h.tool_execute(ws, cfg, "edit_file",
-                       {"path": "sub/a.txt", "old_string": "nope",
-                        "new_string": "x"})
+    r = h.tool_execute(ws=ws, cfg=cfg, name="edit_file",
+                       args={"path": "sub/a.txt", "old_string": "nope",
+                             "new_string": "x"})
     check("tool:edit-miss-is-error", r.startswith("ERROR"), r)
-    r = h.tool_execute(ws, cfg, "list_files", {})
+    r = h.tool_execute(ws=ws, cfg=cfg, name="list_files", args={})
     check("tool:list", "a.txt" in r, r)
-    r = h.tool_execute(ws, cfg, "read_file", {"path": "../../etc/passwd"})
+    r = h.tool_execute(ws=ws, cfg=cfg, name="read_file",
+                       args={"path": "../../etc/passwd"})
     check("tool:escape-refused", r.startswith("ERROR"), r)
-    r = h.tool_execute(ws, cfg, "write_file",
-                       {"path": "/tmp/lc-escape-test", "content": "x"})
+    r = h.tool_execute(ws=ws, cfg=cfg, name="write_file",
+                       args={"path": "/tmp/lc-escape-test",
+                             "content": "x"})
     check("tool:abs-escape-refused", r.startswith("ERROR"), r)
-    r = h.tool_execute(ws, dict(cfg, agent_tool_timeout_s=2),
-                       "run_command", {"command": "sleep 30"})
+    r = h.tool_execute(ws=tempfile.mkdtemp(prefix="lcws-"),
+                       cfg=dict(cfg, agent_tool_timeout_s=2),
+                       name="run_command", args={"command": "sleep 30"})
     check("tool:command-timeout-named", "TIMED OUT" in r, r)
-    r = h.tool_execute(ws, cfg, "run_command", {"command": "echo hi"})
+    r = h.tool_execute(ws=ws, cfg=cfg, name="run_command",
+                       args={"command": "echo hi"})
     check("tool:command-ok", "exit=0" in r and "hi" in r, r)
-    r = h.tool_execute(ws, cfg, "teleport", {})
+    r = h.tool_execute(ws=ws, cfg=cfg, name="teleport", args={})
     check("tool:unknown-tool-named", r.startswith("ERROR: unknown"), r)
+    try:
+        h.tool_execute(ws, cfg, "run_command", {"command": "echo x"})
+        check("tool:keyword-only-signature", False,
+              "positional call should have raised")
+    except TypeError:
+        check("tool:keyword-only-signature", True)
 
 
 GOOD_PROGRAM = """import sys
@@ -135,9 +149,29 @@ print('done')
 """
 
 
+def _scripted_run(cfg, seq, capture_tools=None):
+    """Shared scripted agent runner. Returns (logs, joined)."""
+    def fake_chat(c, m, t, tools=None):
+        if capture_tools is not None:
+            capture_tools.append(tools)
+        msg = seq.pop(0)
+        return (msg["content"], msg["usage"], msg["tool_calls"])
+
+    orig_chat, orig_ident = h.chat, h.check_identity
+    h.chat = fake_chat
+    h.check_identity = lambda c, timeout_s=10: (True, "identity stubbed OK")
+    logs = []
+    try:
+        run = h.HarnessRun(cfg, "b", "", logs.append, lambda: None)
+        run.run()
+    finally:
+        h.chat = orig_chat
+        h.check_identity = orig_ident
+    return logs, "\n".join(logs)
+
+
 def test_agent_loop(cfg):
-    """End-to-end agent run with a scripted chat (no server needed):
-    call 1: one write_file tool call; call 2: final reply."""
+    """End-to-end agent run with a scripted chat (no server needed)."""
     print("agent loop (scripted)")
     cfg = dict(cfg, agent_mode=True,
                runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
@@ -154,23 +188,7 @@ def test_agent_loop(cfg):
                                        "completion_tokens": 2},
          "tool_calls": []},
     ]
-
-    def fake_chat(c, m, t, tools=None):
-        msg = seq.pop(0)
-        return (msg["content"], msg["usage"], msg["tool_calls"])
-
-    orig_chat, orig_ident = h.chat, h.check_identity
-    h.chat = fake_chat
-    h.check_identity = lambda c, timeout_s=10: (True, 'identity stubbed OK')
-    try:
-        logs = []
-        run = h.HarnessRun(cfg, "write a tool program", "",
-                           logs.append, lambda: None)
-        run.run()
-    finally:
-        h.chat = orig_chat
-        h.check_identity = orig_ident
-    joined = "\n".join(logs)
+    logs, joined = _scripted_run(cfg, seq)
     check("agent:run-clean", "RUN CLEAN at round 1" in joined,
           joined[-500:])
     check("agent:tool-call-logged", "tool: write_file" in joined)
@@ -187,28 +205,6 @@ def test_agent_loop(cfg):
               src == GOOD_PROGRAM, src[:80])
 
 
-def main():
-    cfg = dict(h.DEFAULT_CONFIG)
-    cfg["python_bin"] = sys.executable
-    test_channels(cfg)
-    test_tools(cfg)
-    test_agent_loop(cfg)
-    test_budget_refusal(cfg)
-    test_malformed_tool_args(cfg)
-    test_process_group_kill(cfg)
-    print(f"\n{PASS} passed, {FAIL} failed")
-    if FAIL:
-        print("FAILED:", ", ".join(FAILURES))
-        return 1
-    print("REGRESSION BATTERY GREEN")
-    return 0
-
-
-
-
-# ---- v0.2.1 adversarial fixtures -----------------------------------------
-
-
 def test_budget_refusal(cfg):
     """Tool calls arriving after the budget is exhausted must be REFUSED,
     not executed."""
@@ -217,14 +213,15 @@ def test_budget_refusal(cfg):
                runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
                agent_max_tool_calls=1, round_cap=2)
     seq = [
-        {"content": "", "usage": {"prompt_tokens": 5, "completion_tokens": 5},
+        {"content": "", "usage": {"prompt_tokens": 5,
+                                  "completion_tokens": 5},
          "tool_calls": [{"id": "t1", "type": "function",
                          "function": {"name": "write_file",
                                       "arguments": json.dumps({
                                           "path": "program.py",
                                           "content": GOOD_PROGRAM})}}]},
-        # budget now exhausted; the model hallucinates another call anyway:
-        {"content": "", "usage": {"prompt_tokens": 5, "completion_tokens": 5},
+        {"content": "", "usage": {"prompt_tokens": 5,
+                                  "completion_tokens": 5},
          "tool_calls": [{"id": "t2", "type": "function",
                          "function": {"name": "write_file",
                                       "arguments": json.dumps({
@@ -234,22 +231,7 @@ def test_budget_refusal(cfg):
                                        "completion_tokens": 2},
          "tool_calls": []},
     ]
-
-    def fake_chat(c, m, t, tools=None):
-        msg = seq.pop(0)
-        return (msg["content"], msg["usage"], msg["tool_calls"])
-
-    orig_chat, orig_ident = h.chat, h.check_identity
-    h.chat = fake_chat
-    h.check_identity = lambda c, timeout_s=10: (True, "identity stubbed OK")
-    logs = []
-    try:
-        run = h.HarnessRun(cfg, "b", "", logs.append, lambda: None)
-        run.run()
-    finally:
-        h.chat = orig_chat
-        h.check_identity = orig_ident
-    joined = "\n".join(logs)
+    logs, joined = _scripted_run(cfg, seq)
     check("budget:run-clean", "RUN CLEAN at round 1" in joined,
           joined[-400:])
     check("budget:refusal-logged", "tool call REFUSED" in joined)
@@ -269,11 +251,13 @@ def test_malformed_tool_args(cfg):
                runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
                agent_max_tool_calls=4, round_cap=2)
     seq = [
-        {"content": "", "usage": {"prompt_tokens": 5, "completion_tokens": 5},
+        {"content": "", "usage": {"prompt_tokens": 5,
+                                  "completion_tokens": 5},
          "tool_calls": [{"id": "t1", "type": "function",
                          "function": {"name": "read_file",
                                       "arguments": "{not json"}}]},
-        {"content": "", "usage": {"prompt_tokens": 5, "completion_tokens": 5},
+        {"content": "", "usage": {"prompt_tokens": 5,
+                                  "completion_tokens": 5},
          "tool_calls": [{"id": "t2", "type": "function",
                          "function": {"name": "write_file",
                                       "arguments": json.dumps({
@@ -283,22 +267,7 @@ def test_malformed_tool_args(cfg):
                                        "completion_tokens": 2},
          "tool_calls": []},
     ]
-
-    def fake_chat(c, m, t, tools=None):
-        msg = seq.pop(0)
-        return (msg["content"], msg["usage"], msg["tool_calls"])
-
-    orig_chat, orig_ident = h.chat, h.check_identity
-    h.chat = fake_chat
-    h.check_identity = lambda c, timeout_s=10: (True, "identity stubbed OK")
-    logs = []
-    try:
-        run = h.HarnessRun(cfg, "b", "", logs.append, lambda: None)
-        run.run()
-    finally:
-        h.chat = orig_chat
-        h.check_identity = orig_ident
-    joined = "\n".join(logs)
+    _logs, joined = _scripted_run(cfg, seq)
     check("malformed:run-clean", "RUN CLEAN at round 1" in joined,
           joined[-400:])
     check("malformed:named-error", "HARNESS ERROR" not in joined)
@@ -309,11 +278,11 @@ def test_process_group_kill(cfg):
     backgrounded child cannot outlive its parent shell."""
     print("agent command process-group kill")
     ws = tempfile.mkdtemp(prefix="lcws-")
-    r = h.tool_execute(ws, dict(cfg, agent_tool_timeout_s=2),
-                       "run_command",
-                       {"command": "sleep 97 & echo started; sleep 98"})
+    r = h.tool_execute(ws=ws,
+                       cfg=dict(cfg, agent_tool_timeout_s=2),
+                       name="run_command",
+                       args={"command": "sleep 97 & echo started; sleep 98"})
     check("kill:timeout-named", "TIMED OUT" in r, r)
-    # The stray `sleep 97` child must not survive the watchdog.
     linger = None
     for _ in range(10):
         code, out, _t = h._run(["pgrep", "-f", "sleep 97"], 5)
@@ -325,6 +294,126 @@ def test_process_group_kill(cfg):
             break
         time.sleep(0.3)
     check("kill:no-orphan-child", linger is not None, str(linger))
+
+
+def test_network_policy(cfg):
+    print("network policy")
+    ws = tempfile.mkdtemp(prefix="lcws-")
+
+    # offline: network commands refused loudly, with the mode named
+    r = h.tool_execute(ws=ws, cfg=dict(cfg, network_mode="offline"),
+                       name="run_command",
+                       args={"command": "curl http://example.com"})
+    check("net:offline-curl-refused",
+          r.startswith("ERROR") and "offline" in r, r)
+    r = h.tool_execute(ws=ws, cfg=dict(cfg, network_mode="offline"),
+                       name="run_command",
+                       args={"command": "pip install requests"})
+    check("net:offline-pip-refused", r.startswith("ERROR"), r)
+    # offline: hallucinated fetch_url refused too (not offered, but
+    # small models may call it anyway)
+    r = h.tool_execute(ws=ws, cfg=dict(cfg, network_mode="offline"),
+                       name="fetch_url", args={"url": "http://x.example"})
+    check("net:offline-fetch-refused", r.startswith("ERROR") and
+          "offline" in r, r)
+    # fetch: run_command still denylisted
+    r = h.tool_execute(ws=ws, cfg=dict(cfg, network_mode="fetch"),
+                       name="run_command",
+                       args={"command": "wget http://example.com"})
+    check("net:fetch-wget-refused", r.startswith("ERROR") and
+          "fetch_url" in r, r)
+
+    # allowlist semantics
+    check("net:allowlist-subdomain",
+          h._domain_allowed("http://docs.python.org/3/", "python.org"))
+    check("net:allowlist-exact",
+          h._domain_allowed("http://python.org", "python.org"))
+    check("net:allowlist-denied",
+          not h._domain_allowed("http://evil.com/", "python.org"))
+    check("net:allowlist-empty-allows-all",
+          h._domain_allowed("http://anything.example/", ""))
+
+    # fetch: allowed domain goes through _http_get; refused domain
+    # never touches the network
+    seen = []
+
+    def fake_get(url, timeout_s):
+        seen.append(url)
+        return 200, "x" * 9000
+
+    orig_get = h._http_get
+    h._http_get = fake_get
+    try:
+        r = h.tool_execute(ws=ws,
+                           cfg=dict(cfg, network_mode="fetch",
+                                    fetch_allowlist="example.com"),
+                           name="fetch_url",
+                           args={"url": "http://api.example.com/data"})
+        check("net:fetch-allowed-clipped",
+              "HTTP 200" in r and len(r) < 9000
+              and "...[truncated" in r, r[:120])
+        check("net:fetch-allowlist-guarded-network",
+              seen == ["http://api.example.com/data"], str(seen))
+        r = h.tool_execute(ws=ws,
+                           cfg=dict(cfg, network_mode="fetch",
+                                    fetch_allowlist="example.com"),
+                           name="fetch_url",
+                           args={"url": "http://evil.com/"})
+        check("net:fetch-denied-domain",
+              r.startswith("ERROR") and "allowlist" in r, r)
+        r = h.tool_execute(ws=ws,
+                           cfg=dict(cfg, network_mode="fetch"),
+                           name="fetch_url",
+                           args={"url": "ftp://evil.com/"})
+        check("net:fetch-https-only", r.startswith("ERROR"), r)
+    finally:
+        h._http_get = orig_get
+
+    # offline agent runs must not even be offered fetch_url
+    offered = []
+    cfg2 = dict(cfg, agent_mode=True, network_mode="offline",
+                runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+                agent_max_tool_calls=4, round_cap=2)
+    seq = [
+        {"content": "", "usage": {"prompt_tokens": 5,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t1", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "program.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        {"content": "final", "usage": {"prompt_tokens": 5,
+                                       "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+    _logs, joined = _scripted_run(cfg2, seq, capture_tools=offered)
+    check("net:offline-offers-no-fetch-tool",
+          offered and all("fetch_url" not in
+                          (json.dumps(t) if t else "{}")
+                          for t in offered), str(offered)[:200])
+    # and the system prompt states the policy
+    msgs = h.build_messages(cfg2, "b", "", 1, [])
+    check("net:offline-clause-in-prompt",
+          "offline" in msgs[0]["content"])
+
+
+def main():
+    cfg = dict(h.DEFAULT_CONFIG)
+    cfg["python_bin"] = sys.executable
+    test_channels(cfg)
+    test_tools(cfg)
+    test_agent_loop(cfg)
+    test_budget_refusal(cfg)
+    test_malformed_tool_args(cfg)
+    test_process_group_kill(cfg)
+    test_network_policy(cfg)
+    print(f"\n{PASS} passed, {FAIL} failed")
+    if FAIL:
+        print("FAILED:", ", ".join(FAILURES))
+        return 1
+    print("REGRESSION BATTERY GREEN")
+    return 0
+
 
 if __name__ == "__main__":
     sys.exit(main())

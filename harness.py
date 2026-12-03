@@ -47,12 +47,13 @@ import threading
 import time
 import tkinter as tk
 import urllib.error
+import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 APP_NAME = "LocalCoder"
-APP_VERSION = "0.2.1"
+APP_VERSION = "0.3.0"
 
 # --------------------------------------------------------------------------
 # Config
@@ -78,6 +79,13 @@ DEFAULT_CONFIG = {
     "agent_max_tool_calls": 12,     # per round, not per run
     "agent_tool_timeout_s": 30,     # per run_command tool call
     "agent_phase_timeout_s": 900,   # wall clock for one round's tool phase
+    # --- network policy (v0.3) ---
+    # "offline": no network of any kind (denylist on run_command,
+    #   fetch_url not offered). "fetch": run_command still denylisted,
+    #   network only via the audited fetch_url tool + domain allowlist.
+    #   "open": no restrictions (power user; audit the transcript).
+    "network_mode": "offline",
+    "fetch_allowlist": "",          # comma-separated domains, "" = allow all
 }
 
 
@@ -284,13 +292,54 @@ TOOLS_SPEC = [
         "name": "run_command",
         "description": "Run a shell command inside the workspace "
                        "(like bash). Bounded by a watchdog; output is "
-                       "truncated. Use it to try things, not to linger.",
+                       "truncated. Network commands are blocked unless "
+                       "the harness runs in open network mode.",
         "parameters": {"type": "object", "properties": {
             "command": {"type": "string"},
             "timeout_s": {"type": "integer",
                           "description": "max seconds, default 20"}},
             "required": ["command"]}}},
+    {"type": "function", "function": {
+        "name": "fetch_url",
+        "description": "Fetch a http(s) URL and return the response "
+                       "body (clipped). GET only — no request bodies, "
+                       "no headers, so nothing leaves the machine but "
+                       "the URL itself. Subject to the run's domain "
+                       "allowlist.",
+        "parameters": {"type": "object", "properties": {
+            "url": {"type": "string"}},
+            "required": ["url"]}}},
 ]
+
+# Substring denylist for run_command when network_mode is not "open".
+# Honest limitation: it is a word list, not an OS-level sandbox — a
+# determined script can route around it (e.g. via python's urllib). It
+# makes accidental network use loud; deliberate evasion is a transcript-
+# audit matter. True isolation needs sandbox-exec/containers (v0.4+).
+_NET_DENYLIST = ("curl", "wget", "nc ", "ncat", "netcat", "ssh ", "scp ",
+                 "sftp", "ftp ", "telnet", "pip install", "pip3 install",
+                 "npm install", "git clone", "git fetch", "git pull",
+                 "brew install", "rsync ")
+
+
+def _http_get(url, timeout_s):
+    """Bounded GET for the fetch_url tool. Returns (status, body)."""
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "LocalCoder/0.3"})
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        return resp.status, resp.read(262144).decode(
+            "utf-8", errors="replace")
+
+
+def _domain_allowed(url, allowlist):
+    """Empty allowlist = allow all. Otherwise the host must match one
+    of the comma-separated domains (exact or a subdomain of it)."""
+    domains = [d.strip().lower() for d in allowlist.split(",") if d.strip()]
+    if not domains:
+        return True
+    host = urllib.parse.urlparse(url).hostname or ""
+    host = host.lower()
+    return any(host == d or host.endswith("." + d) for d in domains)
 
 _TOOL_OUTPUT_CHARS = 4000
 
@@ -314,10 +363,26 @@ def _safe_path(ws, rel):
     return p
 
 
-def tool_execute(ws, cfg, name, args):
-    """Bounded, loud execution of one tool call. Never raises; failures are
-    returned as ERROR: text so the model can read and react."""
+def tool_execute(*, ws, cfg, name, args):
+    """Bounded, loud execution of one tool call. Keyword-only so a
+    swapped-argument bug is an interpreter error, not a silent one
+    (the twice-made fixture mistake of 2026-12). Never raises; failures
+    are returned as ERROR: text so the model can read and react."""
     try:
+        if name == "fetch_url":
+            if cfg.get("network_mode", "offline") == "offline":
+                return ("ERROR: this run is offline; fetch_url is not "
+                        "available. Work without network access.")
+            url = args["url"]
+            if not url.lower().startswith(("http://", "https://")):
+                return f"ERROR: only http(s) URLs, got {url!r}"
+            if not _domain_allowed(url, cfg.get("fetch_allowlist", "")):
+                allow = cfg.get("fetch_allowlist", "")
+                return ("ERROR: domain not in this run's allowlist "
+                        f"({allow}). Ask the operator or work offline.")
+            timeout = min(int(cfg["agent_tool_timeout_s"]), 30)
+            status, body = _http_get(url, timeout)
+            return _clip(f"HTTP {status}\n" + body)
         if name == "list_files":
             entries = []
             for dirpath, dirnames, filenames in os.walk(ws):
@@ -359,6 +424,18 @@ def tool_execute(ws, cfg, name, args):
                 f.write(text.replace(old, new, 1))
             return f"edited {args['path']}"
         if name == "run_command":
+            if cfg.get("network_mode", "offline") != "open":
+                low = " " + args["command"] + " "
+                hit = next((b.strip() for b in _NET_DENYLIST
+                            if b in low), None)
+                if hit is not None:
+                    mode = cfg.get("network_mode", "offline")
+                    hint = ("use the fetch_url tool instead"
+                            if mode == "fetch" else
+                            "this run is offline; work without network")
+                    return (f"ERROR: '{hit}' is blocked — network "
+                            f"commands are disabled in {mode} mode "
+                            f"({hint}).")
             budget = int(cfg["agent_tool_timeout_s"])
             timeout = min(int(args.get("timeout_s") or 20), budget)
             code, out, timed_out = _run(["bash", "-c", args["command"]],
@@ -425,6 +502,25 @@ def extract_code_block(text):
     return None
 
 
+def _network_clause(cfg):
+    mode = cfg.get("network_mode", "offline")
+    if mode == "offline":
+        return ("\n\nNETWORK: this run is offline. No network access of "
+                "any kind is available; run_command blocks network "
+                "commands. If the brief cannot be satisfied offline, say "
+                "so in your final reply instead of trying.")
+    if mode == "fetch":
+        allow = cfg.get("fetch_allowlist", "").strip()
+        desc = (f"restricted to these domains: {allow}" if allow
+                else "not domain-restricted")
+        return ("\n\nNETWORK: network access is available ONLY through "
+                "the fetch_url tool (GET, audited, " + desc + "). "
+                "run_command still blocks network commands.")
+    return ("\n\nNETWORK: open mode — network commands are permitted. "
+            "Every outbound touch is on the transcript; keep fetches "
+            "few and justified.")
+
+
 def build_messages(cfg, brief, doc_material, round_no, previous_errors):
     """Prompt economy: full brief + docs in round 1; thereafter the brief
     header + PREVIOUS ERRORS + prior code, to survive small context."""
@@ -443,7 +539,8 @@ def build_messages(cfg, brief, doc_material, round_no, previous_errors):
         {"role": "system",
          "content": (SYSTEM_PROMPT.format(
              self_test_arg=cfg["self_test_arg"])
-             + (AGENT_PROMPT_ADDENDUM if cfg.get("agent_mode") else ""))},
+             + (AGENT_PROMPT_ADDENDUM if cfg.get("agent_mode") else "")
+             + (_network_clause(cfg) if cfg.get("agent_mode") else ""))},
         {"role": "user", "content": user},
     ]
 
@@ -655,6 +752,12 @@ class HarnessRun(threading.Thread):
         warned = False
         calls = 0
         transcript = list(messages)
+        # Tools on offer depend on the network policy: offline runs
+        # never see fetch_url.
+        mode = cfg.get("network_mode", "offline")
+        offered_tools = [t for t in TOOLS_SPEC
+                         if mode != "offline"
+                         or t["function"]["name"] != "fetch_url"]
         while True:
             if self.stop_flag.is_set():
                 return None
@@ -668,7 +771,7 @@ class HarnessRun(threading.Thread):
             # real: the phase cannot overrun by a whole chat_timeout_s.
             per_call = max(60, min(int(cfg["chat_timeout_s"]),
                                    int(remaining)))
-            tools = TOOLS_SPEC if calls < budget else None
+            tools = offered_tools if calls < budget else None
             try:
                 outcome = self.chat_interruptible(cfg, transcript,
                                                   per_call, tools=tools)
@@ -717,8 +820,8 @@ class HarnessRun(threading.Thread):
                     if fargs is not None:
                         self.log(f"  tool: {fname}("
                                  + ", ".join(sorted(fargs)) + ")")
-                        result = tool_execute(self.ws_dir, cfg,
-                                              fname, fargs)
+                        result = tool_execute(ws=self.ws_dir, cfg=cfg,
+                                              name=fname, args=fargs)
                     transcript.append({"role": "tool",
                                        "tool_call_id": tc["id"],
                                        "content": result})
@@ -926,6 +1029,25 @@ class HarnessUI:
                                    state=tk.DISABLED)
         self.btn_stop.grid(row=0, column=13, sticky="e")
 
+        # Row 1: network policy (v0.3)
+        ttk.Label(bar, text="Network:").grid(row=1, column=0,
+                                             padx=(0, 3), sticky="w")
+        self.var_network = tk.StringVar(
+            value=self.cfg.get("network_mode", "offline"))
+        netbox = ttk.Combobox(bar, textvariable=self.var_network,
+                              state="readonly", width=8,
+                              values=("offline", "fetch", "open"))
+        netbox.grid(row=1, column=1, padx=(0, 8), sticky="w")
+        ttk.Label(bar, text="Fetch allowlist:").grid(
+            row=1, column=2, padx=(0, 3), sticky="w")
+        self.var_allowlist = tk.StringVar(
+            value=self.cfg.get("fetch_allowlist", ""))
+        ttk.Entry(bar, textvariable=self.var_allowlist, width=40).grid(
+            row=1, column=3, columnspan=6, sticky="w", padx=(0, 8))
+        ttk.Label(bar, text="(domains, comma-separated; blank = allow "
+                            "all; applies to fetch mode)"
+                  ).grid(row=1, column=9, columnspan=4, sticky="w")
+
     # -- main panes --------------------------------------------------------
     def _build_panes(self):
         panes = ttk.Panedwindow(self.root, orient=tk.HORIZONTAL)
@@ -1018,6 +1140,8 @@ class HarnessUI:
         self.cfg["model"] = self.var_model.get().strip()
         self.cfg["round_cap"] = to_int(self.var_rounds, 8)
         self.cfg["agent_mode"] = bool(self.var_agent.get())
+        self.cfg["network_mode"] = self.var_network.get()
+        self.cfg["fetch_allowlist"] = self.var_allowlist.get().strip()
         self.cfg["self_test_timeout_s"] = to_int(self.var_timeout, 120)
         try:
             self.cfg["temperature"] = float(self.var_temp.get())

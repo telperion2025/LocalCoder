@@ -2,7 +2,7 @@
 
 A tkinter round-loop coding harness for small local LLMs (llama-server /
 OpenAI-compatible endpoints). Plain mode and an OpenCode-inspired agent
-mode with tool use.
+mode with tool use and a three-tier network policy.
 
 Design doctrine: no silent failures. Every channel is bounded by a
 watchdog; every failure is named; every verdict is audited.
@@ -35,16 +35,42 @@ python3 harness.py
 Tick "Agent (tools)" to give the model a tool loop, OpenCode-style:
 
 - **Tools**: `list_files`, `read_file`, `write_file`, `edit_file`,
-  `run_command` (shell, watchdog-bounded, output truncated).
+  `run_command` (shell, watchdog-bounded, output truncated, whole
+  process group killed on timeout so backgrounded children cannot
+  outlive the watchdog), plus `fetch_url` when the network policy
+  allows it.
 - **Private workspace**: every run gets `<run-dir>/ws/`; tool paths are
-  confined to that subtree (symlink-checked). The program under test must
-  end up at `ws/program.py`; the same lint/self-test channels then judge
-  it. Self-tests run with the workspace as cwd, so programs may read
-  files they created.
+  confined to that subtree (symlink-checked). The program under test
+  must end up at `ws/program.py`; the same lint/self-test channels then
+  judge it. The workspace persists across rounds within a run, so
+  feedback rounds can read and incrementally edit the prior draft.
 - **Bounds**: per-command timeout (`agent_tool_timeout_s`), a per-round
-  tool-call budget (`agent_max_tool_calls`), and a per-round wall clock
-  (`agent_phase_timeout_s`), all configurable. Every limit violation is
-  a named log line, never a hang.
+  tool-call budget (`agent_max_tool_calls` — post-budget tool calls are
+  refused, not executed), and a per-round wall clock
+  (`agent_phase_timeout_s`). Every limit violation is a named log line,
+  never a hang.
+
+## Network policy (v0.3)
+
+Selected in the GUI; every mode states its rules in the system prompt:
+
+- **offline** (default): no network of any kind. `run_command` blocks
+  network commands via a word denylist (curl, wget, ssh, pip install,
+  git clone, …); `fetch_url` is not even offered to the model, and a
+  hallucinated call to it is refused. Honest limitation: the denylist
+  is a word list, not an OS-level sandbox — a determined script can
+  route around it. True isolation needs sandbox-exec/containers.
+- **fetch**: network only through the audited `fetch_url` tool — GET
+  only, no request bodies or headers, so nothing leaves the machine but
+  the URL itself; responses are clipped; every call is a transcript
+  line. `run_command` stays denylisted. An optional comma-separated
+  domain allowlist (subdomains included) is enforced before any socket
+  opens.
+- **open**: no restrictions; every outbound touch is on the transcript.
+
+Privacy stance: imported documents and briefs never leave the machine.
+fetch_url carries a URL outbound and nothing else — no document
+material is ever sent to the network.
 
 ## Tests
 
@@ -52,10 +78,11 @@ Tick "Agent (tools)" to give the model a tool loop, OpenCode-style:
 python3 tests/run_tests.py
 ```
 
-A 26-check regression battery: channel fixtures (clean, honest-fail,
+A 48-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
-confinement (path-escape refusal, command timeout naming), and a
-scripted end-to-end agent run with no server required.
+confinement and budget refusal, scripted end-to-end agent runs, and
+the network policy (denylist naming, allowlist semantics, offline
+tool-offering, fetch clipping). Headless: no server or display needed.
 
 ## Configuration
 
@@ -75,8 +102,10 @@ scripted end-to-end agent run with no server required.
 | max_tokens | 4096 | generation ceiling |
 | agent_mode | false | tool loop on/off |
 | agent_max_tool_calls | 12 | tool-call budget per round |
-| agent_tool_timeout_s | 30 | per run_command bound |
+| agent_tool_timeout_s | 30 | per run_command/fetch bound |
 | agent_phase_timeout_s | 900 | wall clock for a round's tool phase |
+| network_mode | offline | offline / fetch / open |
+| fetch_allowlist | (empty) | domains for fetch mode; empty = allow all |
 
 ## Docs
 
@@ -87,4 +116,4 @@ plain code files by full text.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.2.0 (agent mode).
+its own project home. Version: v0.3.0 (network policy).
