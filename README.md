@@ -153,4 +153,15 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.0 (library retrieval).
+its own project home. Version: v0.4.1 (review fixes).
+
+v0.4.1 (2026-12-03 review fixes):
+- search_library quotes every query token as an FTS5 phrase, so natural
+  punctuation (commas, apostrophes, slashes, @, ?) can never produce raw
+  fts5 syntax errors; a query is a bag of keywords, never query syntax.
+- ~/.localcoder.json containing valid JSON that is not an object (a
+  list, string or number) falls back to defaults (and then the legacy
+  config) instead of crashing the GUI at startup.
+- fetch_url re-checks the domain allowlist at every redirect hop; an
+  allowlisted page that redirects outside the allowlist is refused
+  loudly (blank allowlist still allows all hops, as documented).

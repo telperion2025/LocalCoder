@@ -137,8 +137,17 @@ def build_index(corpus_dir, db_path, log_fn=None):
     return books, chunks, skipped
 
 
-_FTS_SAFE = re.compile(r'[":()\-*^]')
-
+def _fts_query(query):
+    """Quote each whitespace-separated token as an FTS5 phrase so
+    natural punctuation (commas, apostrophes, slashes, @, ?) can never
+    form FTS5 syntax. A query is a bag of keywords, never query syntax
+    (the 2026-12-03 review: the old blacklist sanitizer let commas and
+    apostrophes through; 'what's a quicksort?' died with a raw fts5
+    syntax error instead of results)."""
+    toks = [t.replace('"', '""') for t in query.split() if t]
+    if not toks:
+        return ""
+    return " ".join('"' + t + '"' for t in toks)
 
 def search_library(db_path, query, k=4):
     """FTS5 keyword search with bm25 ranking. Returns formatted passages
@@ -146,7 +155,7 @@ def search_library(db_path, query, k=4):
     if not index_ok(db_path):
         return ("ERROR: no library index — ask the operator to build one "
                 "(Library field + Build index button).")
-    q = _FTS_SAFE.sub(" ", query).strip()
+    q = _fts_query(query)
     if not q:
         return "ERROR: empty search query."
     db = sqlite3.connect(db_path)

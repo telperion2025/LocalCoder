@@ -4,7 +4,7 @@ import os
 import sys
 
 APP_NAME = "LocalCoder"
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 
 # --------------------------------------------------------------------------
 # Config
@@ -51,7 +51,14 @@ def load_config():
     for candidate in (path, legacy):
         try:
             with open(candidate, "r", encoding="utf-8") as f:
-                cfg.update(json.load(f))
+                loaded = json.load(f)
+            if not isinstance(loaded, dict):
+                # Valid JSON that is not an object (a list, string or
+                # number) is corrupt: dict.update(list) raises TypeError
+                # and used to crash the GUI at startup (2026-12-03
+                # review). Defaults stand; the next candidate is tried.
+                continue
+            cfg.update(loaded)
             break
         except (OSError, ValueError):
             pass

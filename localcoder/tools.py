@@ -88,11 +88,38 @@ _NET_DENYLIST = ("curl", "wget", "nc ", "ncat", "netcat", "ssh ", "scp ",
                  "brew install", "rsync ")
 
 
-def _http_get(url, timeout_s):
-    """Bounded GET for the fetch_url tool. Returns (status, body)."""
+class _RedirectRefused(Exception):
+    """A redirect hop tried to leave the run's allowlist."""
+
+
+class _AllowlistRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirects are followed only while every hop stays inside the
+    run's domain allowlist (the 2026-12-03 review: urlopen follows 3xx
+    silently, so an allowlisted domain that redirects anywhere defeated
+    the allowlist). Empty allowlist = allow all hops, as documented."""
+
+    def __init__(self, allowlist):
+        super().__init__()
+        self._allowlist = allowlist
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _domain_allowed(newurl, self._allowlist):
+            raise _RedirectRefused(
+                f"REDIRECT REFUSED: {newurl} is not in this run's "
+                "allowlist — the fetched page tried to redirect to it.")
+        return super().redirect_request(req, fp, code, msg, headers,
+                                        newurl)
+
+
+def _http_get(url, timeout_s, allowlist=""):
+    """Bounded GET for the fetch_url tool. Returns (status, body).
+    Redirects are followed only within the allowlist (blank = allow
+    all, per the documented policy)."""
+    opener = urllib.request.build_opener(
+        _AllowlistRedirectHandler(allowlist))
     req = urllib.request.Request(
-        url, headers={"User-Agent": "LocalCoder/0.3"})
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        url, headers={"User-Agent": "LocalCoder/0.4"})
+    with opener.open(req, timeout=timeout_s) as resp:
         return resp.status, resp.read(262144).decode(
             "utf-8", errors="replace")
 
@@ -156,7 +183,8 @@ def tool_execute(*, ws, cfg, name, args):
                 return ("ERROR: domain not in this run's allowlist "
                         f"({allow}). Ask the operator or work offline.")
             timeout = min(int(cfg["agent_tool_timeout_s"]), 30)
-            status, body = _http_get(url, timeout)
+            status, body = _http_get(url, timeout,
+                                     cfg.get("fetch_allowlist", ""))
             return _clip(f"HTTP {status}\n" + body)
         if name == "list_files":
             entries = []

@@ -331,7 +331,7 @@ def test_network_policy(cfg):
     # never touches the network
     seen = []
 
-    def fake_get(url, timeout_s):
+    def fake_get(url, timeout_s, allowlist=""):
         seen.append(url)
         return 200, "x" * 9000
 
@@ -424,6 +424,7 @@ def main():
     test_process_group_kill(cfg)
     test_network_policy(cfg)
     test_library(cfg)
+    test_v041_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -524,6 +525,127 @@ def test_library(cfg):
     msgs = h.build_messages(cfg_nolib, "b", "", 1, [])
     check("lib:clause-absent-without-index",
           "search_library" not in msgs[0]["content"])
+
+
+
+def test_v041_fixes(cfg):
+    """v0.4.1 fixes from the 2026-12-03 review: natural-punctuation
+    library queries, non-dict JSON config fallback, and fetch_url
+    redirects re-checked against the allowlist at every hop."""
+    import http.server
+    import socketserver
+    import threading
+
+    print("v0.4.1 fixes")
+
+    # --- fix 1: search_library takes natural punctuation --------------
+    corpus = tempfile.mkdtemp(prefix="lcfix-")
+    db = os.path.join(corpus, "fix-index.db")
+    with open(os.path.join(corpus, "sorting.txt"), "w") as f:
+        f.write("quicksort partitions items around a pivot.\n")
+    h.build_index(corpus, db)
+    for q in ["what's a quicksort?", "sort, search", "sort/search",
+              "user@example.com", "C:\\temp", "a ( b )", "NOT"]:
+        r = h.search_library(db, q, 2)
+        check(f"lib:punctuation-no-syntax-error {q[:12]!r}",
+              not r.startswith("ERROR: search failed"), r[:120])
+    r = h.search_library(db, "what's a quicksort?", 2)
+    check("lib:punctuation-query-hits", "quicksort" in r.lower(), r[:120])
+    r = h.search_library(db, "   ", 2)
+    check("lib:whitespace-query-named-error", r.startswith("ERROR:"), r)
+
+    # --- fix 2: non-dict JSON config falls back, not crashes ----------
+    d = tempfile.mkdtemp(prefix="lccfg-")
+    primary = os.path.join(d, "primary.json")
+    legacy = os.path.join(d, "legacy.json")
+    with open(primary, "w") as f:
+        f.write("[1, 2, 3]")
+    with open(legacy, "w") as f:
+        f.write('{"model": "legacy-model"}')
+    orig_expand = os.path.expanduser
+
+    # APP_NAME is "LocalCoder": ~/.LocalCoder.json is the primary path
+    def fake_expand(path):
+        if path == "~/.LocalCoder.json":
+            return primary
+        if path == "~/.vibe-code-harness.json":
+            return legacy
+        return orig_expand(path)
+
+    os.path.expanduser = fake_expand
+    try:
+        got = h.config.load_config()
+        check("cfg:non-dict-falls-back-to-legacy",
+              got["model"] == "legacy-model", got["model"])
+    finally:
+        os.path.expanduser = orig_expand
+    with open(legacy, "w") as f:
+        f.write('"just a string"')
+    os.path.expanduser = fake_expand
+    try:
+        got = h.config.load_config()
+        check("cfg:all-corrupt-keeps-defaults",
+              got["model"] == h.config.DEFAULT_CONFIG["model"],
+              got["model"])
+    finally:
+        os.path.expanduser = orig_expand
+
+    # --- fix 3: fetch_url redirects re-checked per hop -----------------
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/stay":
+                self.send_response(302)
+                self.send_header("Location",
+                                 f"http://127.0.0.1:{srv_port}/x")
+                self.end_headers()
+            elif self.path == "/leave":
+                self.send_response(302)
+                self.send_header("Location",
+                                 f"http://localhost:{srv_port}/x")
+                self.end_headers()
+            else:
+                body = b"final content"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+    srv_port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        r = h.tool_execute(
+            ws=corpus, cfg=dict(cfg, network_mode="fetch",
+                                fetch_allowlist="127.0.0.1"),
+            name="fetch_url", args={"url": f"http://127.0.0.1:{srv_port}/x"})
+        check("net:fetch-live-direct", "HTTP 200" in r and "final content" in r,
+              r[:120])
+        r = h.tool_execute(
+            ws=corpus, cfg=dict(cfg, network_mode="fetch",
+                                fetch_allowlist="127.0.0.1"),
+            name="fetch_url", args={"url": f"http://127.0.0.1:{srv_port}/stay"})
+        check("net:redirect-inside-allowlist-followed",
+              "HTTP 200" in r and "final content" in r, r[:120])
+        r = h.tool_execute(
+            ws=corpus, cfg=dict(cfg, network_mode="fetch",
+                                fetch_allowlist="127.0.0.1"),
+            name="fetch_url", args={"url": f"http://127.0.0.1:{srv_port}/leave"})
+        check("net:redirect-outside-allowlist-refused",
+              "REDIRECT REFUSED" in r, r[:160])
+        r = h.tool_execute(
+            ws=corpus, cfg=dict(cfg, network_mode="fetch",
+                                fetch_allowlist=""),
+            name="fetch_url", args={"url": f"http://127.0.0.1:{srv_port}/leave"})
+        check("net:redirect-blank-allowlist-allows",
+              "HTTP 200" in r and "final content" in r, r[:120])
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
 
 if __name__ == "__main__":
     sys.exit(main())
