@@ -442,6 +442,7 @@ def main():
     test_v0415_fixes(cfg)
     test_v0416_fixes(cfg)
     test_v0417_fixes(cfg)
+    test_v0418_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -2378,7 +2379,106 @@ def test_v0417_fixes(cfg):
           "(string-set! error)")
 
     # 5. version pin (newest fixture owns the exact pin)
-    check("v0417:version-bumped", h.APP_VERSION == "0.4.17",
+    # exact pin moved to the v0.4.18 fixture
+    check("v0417:version-at-least-0417",
+          tuple(int(x) for x in h.APP_VERSION.split(".")) >= (0, 4, 17),
+          h.APP_VERSION)
+
+
+
+def test_v0418_fixes(cfg):
+    """v0.4.18: audit fidelity after the 20261203-224844 live run,
+    where the agent twice failed extraction and the log could not
+    say WHY (arg names only, transcript discarded). The scripted twin
+    of that run: the model writes the WRONG filename in round 1, gets
+    a re-round that names the workspace, and recovers in round 2."""
+    print("v0.4.18 transcript persistence + named-workspace re-round")
+    cfg = dict(cfg, agent_mode=True,
+               runs_dir=tempfile.mkdtemp(prefix="lcruns18-"),
+               agent_max_tool_calls=4, round_cap=3)
+    seq = [
+        # round 1: writes the WRONG filename, reply has no code block
+        {"content": "", "usage": {"prompt_tokens": 10,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t1", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "solution.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        {"content": "done, see solution.py",
+         "usage": {"prompt_tokens": 20, "completion_tokens": 2},
+         "tool_calls": []},
+        # round 2: writes the required file, clean
+        {"content": "", "usage": {"prompt_tokens": 10,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t2", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "program.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        {"content": "final", "usage": {"prompt_tokens": 20,
+                                       "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+    seen_rounds = []
+
+    def fake_chat(c, m, t_, tools=None):
+        seen_rounds.append([str(x) for x in m])
+        msg = seq.pop(0)
+        return (msg["content"], msg["usage"], msg["tool_calls"])
+
+    orig_chat, orig_ident = h.transport.chat, h.transport.check_identity
+    h.transport.chat = fake_chat
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+    logs = []
+    try:
+        run = h.HarnessRun(cfg, "brief", "", logs.append, lambda: None)
+        run.run()
+    finally:
+        h.transport.chat = orig_chat
+        h.transport.check_identity = orig_ident
+    joined = chr(10).join(logs)
+
+    # 1. the failure names what the agent actually wrote
+    exlines = [l for l in logs if "EXTRACTION" in l]
+    check("v0418:wrong-filename-named",
+          exlines and "workspace contains: solution.py" in exlines[-1],
+          exlines[-1][-160:] if exlines else "no extraction line")
+
+    # 2. the re-round TELLS the model the workspace contents
+    reround_msg = " ".join(seen_rounds[2]) if len(seen_rounds) > 2 else ""
+    check("v0418:reround-names-workspace",
+          "solution.py" in reround_msg and "program.py" in reround_msg,
+          reround_msg[-200:])
+
+    # 3. the run log shows tool VALUES, not just argument names
+    wlines = [l for l in logs if "tool: write_file" in l]
+    check("v0418:tool-log-shows-path",
+          any('path="solution.py"' in l for l in wlines),
+          wlines[-1][-80:] if wlines else "no write_file line")
+
+    # 4. the transcript is persisted with calls AND results
+    rundir = None
+    for line in logs:
+        if "run directory:" in line:
+            rundir = line.split("run directory:")[1].strip()
+    tpath = os.path.join(rundir, "round-1-agent-transcript.json") if rundir else None
+    good, detail = False, "no transcript file"
+    if tpath and os.path.exists(tpath):
+        tr = open(tpath, encoding="utf-8").read()
+        good = ('"path": "solution.py"' in tr
+                and "wrote" in tr
+                and GOOD_PROGRAM[:20] not in tr)   # payload elided
+        if not good:
+            detail = tr[-160:]
+    check("v0418:transcript-persisted", good, detail)
+
+    # 5. the run recovers once the message names the workspace
+    check("v0418:recovers-round-2", "RUN CLEAN at round 2" in joined,
+          joined[-200:])
+
+    # 6. version pin (newest fixture owns the exact pin)
+    check("v0418:version-bumped", h.APP_VERSION == "0.4.18",
           h.APP_VERSION)
 
 

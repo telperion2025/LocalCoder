@@ -325,8 +325,20 @@ class HarnessRun(threading.Thread):
                                   "object, not "
                                   f"{type(fargs).__name__}.")
                     else:
+                        # v0.4.18: audit fidelity — the live run log
+                        # printed argument NAMES only, so a wrong-file
+                        # extraction failure was undiagnosable from the
+                        # log. Short string values are shown (clipped);
+                        # bulky values (file content) stay elided.
+                        parts = []
+                        for k in sorted(fargs):
+                            v = fargs[k]
+                            if isinstance(v, str) and len(k) < 24:
+                                parts.append(f'{k}="{v[:60]}"')
+                            else:
+                                parts.append(k)
                         self.log(f"  tool: {fname}("
-                                 + ", ".join(sorted(fargs)) + ")")
+                                 + ", ".join(parts) + ")")
                         # bound the call (FIFO/hung-fs hangs, cycle 2);
                         # generous over the run_command/fetch bounds.
                         # agent_tool_hang_cap_s overrides for tests.
@@ -358,6 +370,56 @@ class HarnessRun(threading.Thread):
             self._phase_peak = peak_in
             self.log(self._ctx_line(cfg, peak_in))
             return content, transcript
+
+    def _persist_transcript(self, round_no, transcript):
+        """v0.4.18: the agent transcript (tool calls AND tool results)
+        used to exist only in memory — the audit trail for an agent
+        round was one-line summaries. Persist it, bounded: contents
+        and results clipped, write_file/edit payloads elided."""
+        def clip(s, n=2000):
+            s = str(s)
+            return s if len(s) <= n else s[:n] + f"... <clipped {len(s)-n} chars>"
+
+        slim = []
+        for m in transcript:
+            try:
+                role = m.get("role")
+                entry = {"role": role}
+                if m.get("content"):
+                    entry["content"] = clip(m["content"])
+                calls = m.get("tool_calls")
+                if calls:
+                    slim_calls = []
+                    for tc in calls:
+                        if not isinstance(tc, dict):
+                            slim_calls.append(clip(tc))
+                            continue
+                        fn = tc.get("function") or {}
+                        raw = fn.get("arguments")
+                        try:
+                            args = json.loads(raw) if isinstance(raw, str) else raw
+                        except (ValueError, TypeError):
+                            args = raw
+                        if isinstance(args, dict):
+                            args = dict(args)
+                            for big in ("content", "new_string"):
+                                if isinstance(args.get(big), str):
+                                    args[big] = f"<{len(args[big])} chars>"
+                        # keep dicts as dicts (real JSON), clip scalars
+                        slim_calls.append(
+                            {"name": fn.get("name"),
+                             "args": args if isinstance(args, dict)
+                             else clip(args, 2000)})
+                    entry["tool_calls"] = slim_calls
+                slim.append(entry)
+            except Exception as exc:   # noqa: BLE001 — never fail a run
+                slim.append({"role": "unparsable", "error": repr(exc)})
+        try:
+            self.write(f"round-{round_no}-agent-transcript.json",
+                       json.dumps(slim, indent=1))
+        except OSError as exc:
+            self.log(f"WARNING: agent transcript for round {round_no} "
+                     f"could not be saved: {exc}")
 
     def run(self):
         cfg = self.cfg
@@ -431,6 +493,7 @@ class HarnessRun(threading.Thread):
                 if agent_out is None:
                     return
                 content, _transcript = agent_out
+                self._persist_transcript(round_no, _transcript)
                 last_prompt = getattr(self, "_phase_peak", 0)
                 prog = os.path.join(self.ws_dir, "program.py")
                 if os.path.exists(prog):
@@ -450,13 +513,25 @@ class HarnessRun(threading.Thread):
                 else:
                     code = extract_code_block(content)
                     if not code:
+                        # v0.4.18: name what the agent DID write — the
+                        # 20261203-224844 live run failed this twice
+                        # with no way to see the wrong filename
+                        try:
+                            ws_files = sorted(os.listdir(self.ws_dir))[:12]
+                        except OSError:
+                            ws_files = []
+                        ws_note = (", ".join(ws_files) if ws_files
+                                   else "(empty)")
                         self.log("EXTRACTION FAIL (agent): program.py was "
-                                 "never written and the final reply had no "
+                                 "never written (workspace contains: "
+                                 f"{ws_note}) and the final reply had no "
                                  "```python block. Re-rounding.")
                         errors = ["You did not write program.py to the "
                                   "workspace and your final reply had no "
-                                  "code block. Use write_file to create "
-                                  "program.py before answering."]
+                                  "code block. Your workspace currently "
+                                  f"contains: {ws_note}. Use write_file "
+                                  "with the exact path 'program.py' "
+                                  "before answering."]
                         self.write(f"round-{round_no}-raw.txt",
                                    content or "(no content in reply)")
                         continue

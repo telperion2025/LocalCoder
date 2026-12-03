@@ -80,7 +80,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 254-check regression battery: channel fixtures (clean, honest-fail,
+A 260-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -155,7 +155,7 @@ localcoder/
   library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
-tests/run_tests.py         254-check regression battery (headless)
+tests/run_tests.py         260-check regression battery (headless)
 .github/workflows/tests.yml CI: the battery on ubuntu + macOS runners
 ```
 
@@ -166,7 +166,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.17 (seatbelt profile by file + subprocess-probe isolation).
+its own project home. Version: v0.4.18 (agent transcript persistence + named-workspace re-rounds).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -436,6 +436,30 @@ v0.4.14 (Settings dialog + menubar):
   logs the clamp and still dies with the named phase-timeout message;
   each guard was mutation-tested (registry minus one key, handler
   rename, clamp-line removal — each a named FAIL).
+
+v0.4.18 (agent transcript persistence + named-workspace re-rounds):
+- From the first live agent EXTRACTION FAIL cycle (run
+  20261203-224844, gpt-oss-120b: two identical rounds, each 12 tool
+  calls, program.py never produced): the audit trail could not say
+  WHY. The run log printed tool argument NAMES only (write_file(
+  content, path)) and the agent transcript — tool calls AND tool
+  results — was discarded in memory. Three fixes:
+- The agent transcript is persisted per round
+  (round-N-agent-transcript.json, bounded: contents/results clipped,
+  write payloads elided) — an auditable record of every tool call
+  and what came back.
+- Tool log lines show short argument VALUES now
+  (tool: write_file(path="solution.py", content)) — the wrong
+  filename is visible in the live log, not just the transcript.
+- EXTRACTION FAIL names what the agent DID write ("workspace
+  contains: solution.py") and the re-round message tells the model
+  the same, with the exact required path — a naming miss becomes
+  self-correctable instead of a deterministic blind retry.
+- Battery: 260 checks. The v0418 fixture is the scripted twin of
+  the live failure (wrong filename round 1 → named re-round →
+  recovers RUN CLEAN at round 2). Mutation-tested: transcript
+  persistence removal and workspace-listing removal each fail by
+  name.
 
 v0.4.17 (seatbelt profile by file + subprocess-probe isolation):
 - The v0.4.16 macOS leg finished (no crash — the guards held) with
