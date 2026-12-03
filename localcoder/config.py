@@ -4,7 +4,7 @@ import os
 import sys
 
 APP_NAME = "LocalCoder"
-APP_VERSION = "0.4.7"
+APP_VERSION = "0.4.8"
 
 # --------------------------------------------------------------------------
 # Config
@@ -41,6 +41,13 @@ DEFAULT_CONFIG = {
     "library_dir": "",              # corpus of books/specs/examples to index
     "library_db": os.path.expanduser("~/.localcoder-library.db"),
     "library_top_k": 4,             # passages per search_library call
+    # --- server management (v0.4.8) ---
+    "server_binary": "llama-server",  # or an absolute path
+    "server_model_path": "",          # the .gguf to load
+    "server_port": 8080,
+    "server_cpu_only": True,          # --n-gpu-layers 0 unless unticked
+    "server_start_timeout_s": 180,    # CPU load of a 3B can take a while
+    "server_ctx": 8192,               # passed as --ctx-size
 }
 
 

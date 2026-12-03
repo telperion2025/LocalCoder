@@ -1,0 +1,207 @@
+"""llama-server lifecycle management: start, health-wait, stop.
+
+Doctrine applies to the server too: every failure is named in the log,
+nothing raises, every wait is bounded. The harness only ever kills
+processes it started itself (tracked by the ServerHandle); a server
+someone else started is detected, named, and left alone.
+"""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import threading
+import time
+import urllib.request
+
+HEALTH_TIMEOUT_S = 2          # per-probe bound
+OUT_TAIL_BYTES = 200_000      # server stderr kept (tail) for naming
+
+
+class ServerHandle:
+    """One llama-server process started by this harness."""
+
+    def __init__(self, proc, port, external=False):
+        self.proc = proc          # None for an externally-started server
+        self.port = port
+        self.external = external
+
+    def alive(self):
+        if self.external:
+            ok, _ = _probe(self.port)
+            return ok
+        return self.proc is not None and self.proc.poll() is None
+
+
+def _probe(port):
+    """(healthy, message) for GET /v1/models on the port."""
+    url = f"http://127.0.0.1:{port}/v1/models"
+    try:
+        with urllib.request.urlopen(url, timeout=HEALTH_TIMEOUT_S) as r:
+            body = json.loads(r.read().decode("utf-8", errors="replace"))
+        ids = [i.get("id") for i in body.get("data", [])
+               if isinstance(i, dict) and i.get("id")]
+        return True, f"healthy: {ids}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _drain_tail(pipe, box):
+    """Keep the tail of the server's output so a startup death can be
+    named with its actual last words (bounded, like the channels)."""
+    try:
+        raw = getattr(pipe, "buffer", pipe)
+        while True:
+            piece = raw.read1(65536)
+            if not piece:
+                break
+            text = (piece.decode("utf-8", errors="replace")
+                    if isinstance(piece, bytes) else piece)
+            box["buf"] = (box.get("buf", "") + text)[-OUT_TAIL_BYTES:]
+    except Exception:
+        pass
+    finally:
+        try:
+            pipe.close()
+        except Exception:
+            pass
+
+
+def start_server(cfg, log_fn):
+    """Start llama-server per cfg and wait for health. Returns a
+    ServerHandle, or None (named in the log) on failure. Never raises.
+
+    cfg keys: server_binary, server_model_path, server_port,
+    server_cpu_only, server_start_timeout_s, server_ctx (optional).
+    """
+    log = log_fn or (lambda m: None)
+
+    binary = cfg.get("server_binary", "llama-server")
+    resolved = shutil.which(binary) if not os.path.isabs(binary) else binary
+    if not resolved or (os.path.isabs(binary) and not os.path.exists(binary)):
+        log(f"SERVER NOT STARTED: '{binary}' not found — install "
+            "llama.cpp or set server_binary to the llama-server path.")
+        return None
+    if resolved and not os.path.exists(resolved):
+        log(f"SERVER NOT STARTED: '{resolved}' does not exist.")
+        return None
+
+    model = (cfg.get("server_model_path") or "").strip()
+    if not model:
+        log("SERVER NOT STARTED: no model file set — pick the .gguf in "
+            "the Server row.")
+        return None
+    if not os.path.exists(model):
+        log(f"SERVER NOT STARTED: model file {model!r} does not exist.")
+        return None
+
+    try:
+        port = int(cfg.get("server_port", 8080))
+    except (TypeError, ValueError):
+        log(f"SERVER NOT STARTED: port {cfg.get('server_port')!r} is "
+            "not a number.")
+        return None
+    if not 1 <= port <= 65535:
+        log(f"SERVER NOT STARTED: port {port} out of range.")
+        return None
+
+    # If a server already answers on the port, use it and say so —
+    # never start a second one on top of it, and never kill it.
+    ok, msg = _probe(port)
+    if ok:
+        log(f"a server is already answering on port {port} ({msg}) — "
+            "using it; LocalCoder will not manage or stop it.")
+        return ServerHandle(None, port, external=True)
+
+    cmd = [resolved, "-m", model,
+           "--host", "127.0.0.1", "--port", str(port)]
+    if cfg.get("server_ctx"):
+        try:
+            cmd += ["--ctx-size", str(int(cfg["server_ctx"]))]
+        except (TypeError, ValueError):
+            pass
+    if cfg.get("server_cpu_only", True):
+        # explicit CPU-only: zero GPU layers, no matter what
+        # llama.cpp would auto-detect (the user's requirement: the
+        # option must exist and default to on)
+        cmd += ["--n-gpu-layers", "0"]
+    log("starting: " + " ".join(cmd))
+
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL, start_new_session=True)
+    except OSError as exc:
+        log(f"SERVER NOT STARTED: cannot run {resolved!r}: {exc}")
+        return None
+
+    box = {"buf": ""}
+    for pipe in (proc.stdout, proc.stderr):
+        threading.Thread(target=_drain_tail, args=(pipe, box),
+                         daemon=True).start()
+
+    try:
+        timeout = max(3, int(cfg.get("server_start_timeout_s", 180)))
+    except (TypeError, ValueError):
+        timeout = 180
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if proc.poll() is not None:
+            tail = box.get("buf", "").strip()[-1500:]
+            log(f"SERVER DIED DURING STARTUP (exit {proc.returncode}). "
+                f"Last output:\n{tail or '(none)'}")
+            return None
+        ok, _msg = _probe(port)
+        if ok:
+            log(f"server healthy on port {port} after "
+                f"{time.time() - t0:.0f}s"
+                + (" (CPU-only)" if cfg.get("server_cpu_only", True)
+                   else ""))
+            return ServerHandle(proc, port)
+        time.sleep(1)
+    # bounded wait exceeded: kill what we started, name it
+    stop_server(ServerHandle(proc, port), log_fn=log)
+    log(f"SERVER NOT STARTED: not healthy after {timeout}s — killed. "
+        f"Last output:\n{box.get('buf', '').strip()[-1500:] or '(none)'}")
+    return None
+
+
+def stop_server(handle, log_fn=None, timeout_s=10):
+    """Stop a server WE started. External servers are refused loudly.
+    Returns True if the process is gone (or was never ours)."""
+    log = log_fn or (lambda m: None)
+    if handle is None:
+        return True
+    if handle.external:
+        log(f"server on port {handle.port} was not started by "
+            "LocalCoder — leaving it alone.")
+        return False
+    proc = handle.proc
+    if proc is None or proc.poll() is not None:
+        return True
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=timeout_s)
+        log(f"server on port {handle.port} stopped "
+            f"(exit {proc.returncode}).")
+        return True
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, OSError):
+            proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            log(f"server on port {handle.port} refused to die even "
+                "after SIGKILL — check it manually.")
+            return False
+        log(f"server on port {handle.port} killed after refusing "
+            f"SIGTERM within {timeout_s}s.")
+        return True

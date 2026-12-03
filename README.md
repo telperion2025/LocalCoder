@@ -153,7 +153,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.7 (sixth review).
+its own project home. Version: v0.4.8 (sixth review + server management).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -273,3 +273,20 @@ v0.4.7 (sixth full review):
   reverted and confirmed to fail the battery; the usage-normalization
   fixture now converts a crashing mutation into a named FAIL instead
   of a battery traceback.
+
+v0.4.8 (server management):
+- New Server row: LocalCoder starts llama-server itself — model path
+  (+ Browse), port, and a CPU-only tick that passes --n-gpu-layers 0
+  (default ON, so a GPU-less start never silently grabs layers).
+  Startup runs in a background thread (the GUI never freezes during
+  a CPU load) with a bounded health wait; a server that dies during
+  startup is named with its last output lines.
+- A server already answering on the port is detected, used, and
+  never touched: LocalCoder only stops processes it started itself.
+  Closing the window stops a server the harness started.
+- Endpoint field auto-syncs to the started port in localhost
+  workflows (remote endpoints are never rewritten).
+- Headless API: localcoder.server.start_server / stop_server, all
+  failures named, nothing raises; battery covers healthy start,
+  CPU/GPU flag, ctx passing, startup death, health-timeout kill,
+  missing binary/model, bad port, and external-server immunity.

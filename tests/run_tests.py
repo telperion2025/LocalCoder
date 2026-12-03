@@ -11,6 +11,7 @@ hallucination guard).
 """
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -431,6 +432,7 @@ def main():
     test_round3(cfg)
     test_cycle4(cfg)
     test_cycle5(cfg)
+    test_server(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -1295,6 +1297,161 @@ def test_cycle5(cfg):
             check("c6:index-usable-after-rebuild",
                   "passage" in h.search_library(dbp, "needle", 1),
                   "(no passages)")
+
+
+def _fake_server_bin(path, mode, port):
+    """Write an executable fake llama-server used by the server tests.
+
+    modes: healthy (serves /v1/models), die (exits with stderr),
+    mute (runs forever, never healthy). argv is echoed to <path>.argv
+    """
+    script = f"""#!/usr/bin/env python3
+import sys, time
+open({path!r} + ".argv", "w").write(repr(sys.argv))
+mode = {mode!r}
+if mode == "die":
+    sys.stderr.write("llama.cpp error: model file is corrupt\\n")
+    sys.exit(2)
+if mode == "mute":
+    time.sleep(300)
+    sys.exit(0)
+# healthy: tiny OpenAI-compatible /v1/models server
+port = int(sys.argv[sys.argv.index("--port") + 1])
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b'{{"data": [{{"id": "ministral-3b"}}]}}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+srv = HTTPServer(("127.0.0.1", port), H)
+srv.serve_forever()
+"""
+    with open(path, "w") as f:
+        f.write(script)
+    os.chmod(path, 0o755)
+
+
+def test_server(cfg):
+    """Server lifecycle (v0.4.8): bounded start, named failures, CPU
+    flag, external-server respect, clean stop."""
+    print("server management")
+    from localcoder.server import start_server, stop_server
+    base_port = 18100
+
+    def scfg(port, mode_bin, **over):
+        c = dict(cfg)
+        c.update(server_binary=mode_bin, server_model_path=cfg["_gguf"],
+                 server_port=port, server_start_timeout_s=8,
+                 server_cpu_only=True, server_ctx=4096)
+        c.update(over)
+        return c
+
+    # a plausible gguf stand-in
+    with tempfile.TemporaryDirectory(prefix="lcsv-") as td:
+        gguf = os.path.join(td, "model.Q5_K_M.gguf")
+        with open(gguf, "wb") as f:
+            f.write(b"GGUF magic")
+        cfg["_gguf"] = gguf
+
+        # 1. healthy start, CPU flag present, then clean stop
+        port = base_port
+        binp = os.path.join(td, f"fake{port}")
+        _fake_server_bin(binp, "healthy", port)
+        logs = []
+        hnd = start_server(scfg(port, binp), logs.append)
+        check("srv:healthy-start", hnd is not None and hnd.alive(),
+              "; ".join(logs)[-100:])
+        argv = eval(open(binp + ".argv").read())  # written by the fake
+        check("srv:cpu-flag", "--n-gpu-layers" in argv
+              and argv[argv.index("--n-gpu-layers") + 1] == "0",
+              repr(argv)[:90])
+        check("srv:ctx-passed", "--ctx-size" in argv
+              and argv[argv.index("--ctx-size") + 1] == "4096",
+              repr(argv)[:90])
+        ok = stop_server(hnd, log_fn=logs.append)
+        check("srv:clean-stop", ok and not hnd.alive(),
+              f"ok={ok} alive={hnd.alive()}")
+
+        # 2. GPU allowed: no CPU flag
+        port = base_port + 1
+        binp = os.path.join(td, f"fake{port}")
+        _fake_server_bin(binp, "healthy", port)
+        hnd = start_server(scfg(port, binp, server_cpu_only=False),
+                           lambda m: None)
+        argv = eval(open(binp + ".argv").read())
+        check("srv:gpu-allowed-no-flag", "--n-gpu-layers" not in argv,
+              repr(argv)[:90])
+        stop_server(hnd)
+
+        # 3. dies during startup: named with its last words
+        binp = os.path.join(td, "dies")
+        _fake_server_bin(binp, "die", 0)
+        logs = []
+        hnd = start_server(scfg(base_port + 2, binp), logs.append)
+        check("srv:startup-death-named",
+              hnd is None and any("DIED DURING STARTUP" in l for l in logs)
+              and any("corrupt" in l for l in logs),
+              "; ".join(logs)[-120:])
+
+        # 4. never healthy: bounded wait, killed, named
+        binp = os.path.join(td, "mute")
+        _fake_server_bin(binp, "mute", 0)
+        logs = []
+        hnd = start_server(scfg(base_port + 3, binp,
+                                server_start_timeout_s=3), logs.append)
+        check("srv:health-timeout-kills",
+              hnd is None
+              and any("not healthy after 3s" in l for l in logs),
+              "; ".join(logs)[-120:])
+
+        # 5. named refusals: binary, model, port
+        logs = []
+        hnd = start_server(scfg(base_port + 4, os.path.join(td, "nope")),
+                           logs.append)
+        check("srv:missing-binary-named",
+              hnd is None and any("not found" in l for l in logs),
+              "; ".join(logs)[-80:])
+        logs = []
+        hnd = start_server(scfg(base_port + 5, binp,
+                               server_model_path="/no/such.gguf"),
+                          logs.append)
+        check("srv:missing-model-named",
+              hnd is None and any("does not exist" in l for l in logs),
+              "; ".join(logs)[-80:])
+        logs = []
+        hnd = start_server(scfg(base_port + 6, binp, server_port="eight"),
+                           logs.append)
+        check("srv:bad-port-named",
+              hnd is None and any("not a number" in l for l in logs),
+              "; ".join(logs)[-80:])
+
+        # 6. external server: detected, never managed, never killed
+        port = base_port + 7
+        binp = os.path.join(td, f"fake{port}")
+        _fake_server_bin(binp, "healthy", port)
+        ext = subprocess.Popen([binp, "--port", str(port)])
+        time.sleep(1.5)   # let it bind
+        logs = []
+        hnd = start_server(scfg(port, binp), logs.append)
+        check("srv:external-detected",
+              hnd is not None and hnd.external
+              and any("already answering" in l for l in logs),
+              "; ".join(logs)[-100:])
+        killed = stop_server(hnd, log_fn=logs.append)
+        still = ext.poll() is None
+        check("srv:external-untouched",
+              killed is False and still,
+              f"killed={killed} external-alive={still}")
+        ext.terminate()
+        ext.wait()
+
+        # 7. stopping a dead handle is a no-op True
+        check("srv:stop-dead-true", stop_server(None) is True)
 
 
 if __name__ == "__main__":

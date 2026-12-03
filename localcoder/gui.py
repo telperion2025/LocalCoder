@@ -11,6 +11,7 @@ from .config import (APP_NAME, APP_VERSION, load_config, save_config)
 from .docs import read_document
 from .library import build_index, index_ok
 from .runner import HarnessRun
+from .server import start_server, stop_server
 from .transport import check_identity
 
 class HarnessUI:
@@ -19,6 +20,8 @@ class HarnessUI:
         self.cfg = load_config()
         self.docs = []          # list of (filename, material_text)
         self.run = None
+        self.indexer = None
+        self.server_handle = None
         self.ui_queue = queue.Queue()
 
         root.title(f"{APP_NAME} v{APP_VERSION}")
@@ -32,6 +35,8 @@ class HarnessUI:
         if index_ok(self.cfg["library_db"]):
             self.var_library_status.set("index ready")
         self.root.after(100, self._drain_queue)
+        # a server we started must not outlive the window
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # -- toolbar & config ------------------------------------------------
     def _build_toolbar(self):
@@ -114,6 +119,41 @@ class HarnessUI:
         ttk.Label(bar, textvariable=self.var_library_status).grid(
             row=2, column=8, columnspan=5, sticky="w")
 
+        # Row 3: server management (v0.4.8) — start llama-server from
+        # the GUI, with an explicit CPU-only option (default on)
+        ttk.Label(bar, text="Server:").grid(row=3, column=0,
+                                            padx=(0, 3), sticky="w")
+        self.var_server_model = tk.StringVar(
+            value=self.cfg.get("server_model_path", ""))
+        ttk.Entry(bar, textvariable=self.var_server_model, width=38).grid(
+            row=3, column=1, columnspan=5, sticky="w", padx=(0, 4))
+        ttk.Button(bar, text="Browse…",
+                   command=self.on_pick_model).grid(
+            row=3, column=6, padx=(0, 6), sticky="w")
+        self.var_server_port = tk.StringVar(
+            value=str(self.cfg.get("server_port", 8080)))
+        ttk.Label(bar, text="Port:").grid(row=3, column=7,
+                                          padx=(0, 3), sticky="w")
+        ttk.Spinbox(bar, from_=1024, to=65535, width=6,
+                    textvariable=self.var_server_port).grid(
+            row=3, column=8, padx=(0, 8), sticky="w")
+        self.var_server_cpu = tk.BooleanVar(
+            value=bool(self.cfg.get("server_cpu_only", True)))
+        ttk.Checkbutton(bar, text="CPU only",
+                        variable=self.var_server_cpu).grid(
+            row=3, column=9, padx=(0, 8), sticky="w")
+        self.btn_server_start = ttk.Button(bar, text="Start server",
+                                           command=self.on_start_server)
+        self.btn_server_start.grid(row=3, column=10, padx=(0, 5),
+                                   sticky="w")
+        self.btn_server_stop = ttk.Button(bar, text="Stop server",
+                                          command=self.on_stop_server,
+                                          state=tk.DISABLED)
+        self.btn_server_stop.grid(row=3, column=11, sticky="w")
+        self.var_server_status = tk.StringVar(value="server not managed")
+        ttk.Label(bar, textvariable=self.var_server_status).grid(
+            row=3, column=12, columnspan=2, sticky="w", padx=(6, 0))
+
     # -- main panes --------------------------------------------------------
     def _build_panes(self):
         panes = ttk.Panedwindow(self.root, orient=tk.HORIZONTAL)
@@ -158,6 +198,74 @@ class HarnessUI:
         bar.grid(row=3, sticky="ew")
         self.var_status = tk.StringVar(value="idle")
         ttk.Label(bar, textvariable=self.var_status).grid(row=0, column=0)
+
+    def on_pick_model(self):
+        p = filedialog.askopenfilename(
+            title="Pick the GGUF model file",
+            filetypes=[("GGUF models", "*.gguf"), ("All files", "*.*")])
+        if p:
+            self.var_server_model.set(p)
+
+    def on_start_server(self):
+        self._collect_cfg()
+        cfg = dict(self.cfg)
+        if self.server_handle is not None and self.server_handle.alive():
+            self.log_line("SERVER: a managed server is already running "
+                          "— stop it first.")
+            return
+        self.btn_server_start.config(state=tk.DISABLED)
+        self.var_server_status.set("starting…")
+        self.log_line("starting llama-server (CPU only)"
+                      if cfg.get("server_cpu_only", True)
+                      else "starting llama-server (GPU allowed)")
+
+        def work():
+            handle = start_server(cfg, log_fn=self.ui_queue.put)
+
+            def finish():
+                self.server_handle = handle
+                if handle is not None and handle.alive():
+                    self.var_server_status.set(
+                        f"running on :{handle.port}"
+                        + (" (external)" if handle.external else ""))
+                    self.btn_server_stop.config(
+                        state=tk.DISABLED if handle.external
+                        else tk.NORMAL)
+                    # keep the Endpoint field in sync for localhost
+                    # workflows (never touch a remote endpoint)
+                    cur = self.var_endpoint.get()
+                    if cur.startswith("http://127.0.0.1"):
+                        self.var_endpoint.set(
+                            f"http://127.0.0.1:{handle.port}/v1")
+                else:
+                    self.var_server_status.set("not running")
+                self.btn_server_start.config(state=tk.NORMAL)
+            self.root.after(0, finish)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_stop_server(self):
+        if self.server_handle is None:
+            return
+        handle = self.server_handle
+
+        def work():
+            stop_server(handle, log_fn=self.ui_queue.put)
+
+            def finish():
+                self.var_server_status.set("server not managed")
+                self.btn_server_stop.config(state=tk.DISABLED)
+                self.server_handle = None
+            self.root.after(0, finish)
+
+        self.var_server_status.set("stopping…")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_close(self):
+        # stop only a server WE started; external servers stay
+        if self.server_handle is not None and not self.server_handle.external:
+            stop_server(self.server_handle, timeout_s=10)
+        self.root.destroy()
 
     # -- event handlers ---------------------------------------------------
     def on_build_index(self):
@@ -274,6 +382,12 @@ class HarnessUI:
         self.cfg["network_mode"] = self.var_network.get()
         self.cfg["fetch_allowlist"] = self.var_allowlist.get().strip()
         self.cfg["library_dir"] = self.var_library_dir.get().strip()
+        self.cfg["server_model_path"] = self.var_server_model.get().strip()
+        try:
+            self.cfg["server_port"] = int(self.var_server_port.get())
+        except ValueError:
+            pass
+        self.cfg["server_cpu_only"] = bool(self.var_server_cpu.get())
         self.cfg["self_test_timeout_s"] = to_int(self.var_timeout, 120)
         try:
             self.cfg["temperature"] = float(self.var_temp.get())

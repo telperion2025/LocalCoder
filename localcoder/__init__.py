@@ -13,6 +13,7 @@ from .prompts import (SYSTEM_PROMPT, AGENT_PROMPT_ADDENDUM,
                       extract_code_block)
 from .channels import _run, channel_lint, channel_selftest
 from .library import build_index, search_library, index_ok
+from .server import start_server, stop_server
 from .runner import HarnessRun
 
 __version__ = APP_VERSION
