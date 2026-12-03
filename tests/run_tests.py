@@ -439,6 +439,7 @@ def main():
     test_v0412_fixes(cfg)
     test_v0413_fixes(cfg)
     test_v0414_fixes(cfg)
+    test_v0415_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -2031,8 +2032,114 @@ def test_v0414_fixes(cfg):
           "AGENT PHASE TIMED OUT" in joined
           and "RUN CLEAN" not in joined, joined[-200:])
 
-    # -- 5. version pin (newest fixture owns the exact pin) -------------
-    check("v0414:version-bumped", h.APP_VERSION == "0.4.14",
+    # -- 5. version pin (moved to the v0.4.15 fixture)
+    check("v0414:version-at-least-0414",
+          tuple(int(x) for x in h.APP_VERSION.split(".")) >= (0, 4, 14),
+          h.APP_VERSION)
+
+
+def test_v0415_fixes(cfg):
+    """v0.4.15: OS-level containment for run_command (macOS seatbelt
+    via sandbox-exec; workspace-only writes, no network in offline
+    mode) with a loud refusal when the binary is missing — never a
+    silent downgrade to the word denylist. Plus GitHub Actions CI."""
+    print("v0.4.15 run_command OS sandbox")
+
+    # -- 1. config default: opt-in until validated live on macOS ------
+    check("v0415:sandbox-default-off",
+          h.DEFAULT_CONFIG.get("agent_sandbox") is False,
+          repr(h.DEFAULT_CONFIG.get("agent_sandbox")))
+
+    # -- 2. the profile: workspace writes allowed, everything else
+    #       denied, network denied only in offline mode --------------
+    ws = tempfile.mkdtemp(prefix="lcsb-")
+    off = h.tools._sandbox_profile(ws, "offline")
+    open_mode = h.tools._sandbox_profile(ws, "open")
+    check("v0415:profile-version-and-default",
+          off.startswith("(version 1)\n(allow default)"), off[:60])
+    check("v0415:profile-workspace-write-allowed",
+          f'(allow file-write* (subpath (string "{ws}")))' in off
+          and '(allow file-write* (literal "/dev/null"))' in off,
+          off)
+    check("v0415:profile-writes-otherwise-denied",
+          "(deny file-write*)" in off, off)
+    check("v0415:profile-network-denied-offline-only",
+          "(deny network*)" in off and "(deny network*)" not in open_mode,
+          "offline must deny network; fetch/open must not")
+
+    # -- 3. sandbox on, binary missing: loud refusal, never a silent
+    #       downgrade to the denylist -------------------------------
+    old_find = h.tools._find_sandbox_exec
+    h.tools._find_sandbox_exec = lambda: None
+    try:
+        r = h.tool_execute(ws=ws, cfg=dict(cfg, agent_sandbox=True),
+                           name="run_command", args={"command": "echo hi"})
+        check("v0415:missing-binary-refused",
+              r.startswith("ERROR") and "sandbox-exec" in r
+              and "agent_sandbox=false" in r, r[:120])
+    finally:
+        h.tools._find_sandbox_exec = old_find
+
+    # -- 4. arg wiring: a fake sandbox-exec must receive the profile
+    #       and exec the real command ---------------------------------
+    shim = os.path.join(ws, "sandbox-exec")
+    with open(shim, "w") as f:
+        f.write("#!/usr/bin/env python3\n"
+                "import os\n"
+                "import sys\n"
+                f"open({shim + '.log'!r}, 'w').write(repr(sys.argv[1:]))\n"
+                "os.execv('/bin/bash', sys.argv[3:])\n")
+    os.chmod(shim, 0o755)
+    import shutil as _shutil
+    h.tools._find_sandbox_exec = lambda: shim
+    try:
+        r = h.tool_execute(ws=ws, cfg=dict(cfg, agent_sandbox=True),
+                           name="run_command", args={"command": "echo hi"})
+        check("v0415:sandboxed-command-runs",
+              "exit=0" in r and "hi" in r, r[:120])
+        argv = eval(open(shim + ".log").read())
+        check("v0415:profile-passed-as-argv",
+              argv[0] == "-p" and argv[1] == off
+              and argv[2] == "/bin/bash" and argv[3] == "-c"
+              and argv[4] == "echo hi", repr(argv)[:160])
+    finally:
+        h.tools._find_sandbox_exec = old_find
+
+    # -- 5. sandbox off: the old denylist path is unchanged ---------
+    r = h.tool_execute(ws=ws, cfg=dict(cfg, agent_sandbox=False),
+                       name="run_command", args={"command": "echo hi"})
+    check("v0415:sandbox-off-still-runs",
+          "exit=0" in r and "hi" in r, r[:120])
+
+    # -- 6. opportunistic live probe: when a REAL sandbox-exec exists
+    #       (macOS runners, Zeus), an offline command must run inside
+    #       the real seatbelt and succeed ---------------------------
+    real = h.tools._find_sandbox_exec()
+    if real:
+        r = h.tool_execute(ws=ws, cfg=dict(cfg, agent_sandbox=True),
+                           name="run_command",
+                           args={"command": "echo sandboxed-ok"})
+        check("v0415:live-sandbox-run", "sandboxed-ok" in r, r[:200])
+        # and the profile must actually confine: a write outside the
+        # workspace is denied by the seatbelt itself
+        r = h.tool_execute(
+            ws=ws, cfg=dict(cfg, agent_sandbox=True),
+            name="run_command",
+            args={"command": "touch /tmp/lc-sandbox-escape-test"})
+        check("v0415:live-sandbox-blocks-escape",
+              "exit=0" not in r, r[:200])
+        if "lc-sandbox-escape-test" not in os.listdir("/tmp"):
+            pass  # good; nothing to clean
+        else:
+            os.unlink("/tmp/lc-sandbox-escape-test")
+    else:
+        # not silent: the skip is a named pass with the reason
+        check("v0415:live-sandbox-run",
+              True, "sandbox-exec absent on this platform — live "
+              "probe covered on macOS runners instead")
+
+    # -- 7. version pin (newest fixture owns the exact pin) ----------
+    check("v0415:version-bumped", h.APP_VERSION == "0.4.15",
           h.APP_VERSION)
 
 

@@ -57,6 +57,8 @@ SETTINGS_FIELDS = [
      "int", "per run_command / fetch_url bound"),
     ("Agent mode", "agent_phase_timeout_s", "Agent phase timeout (s)",
      "int", "wall clock for one round's whole tool phase"),
+    ("Agent mode", "agent_sandbox", "OS sandbox for run_command",
+     "bool", "macOS seatbelt: workspace-only writes, no network (offline); refuses loudly if sandbox-exec is missing"),
     ("Network", "network_mode", "Network mode",
      "choice:offline,fetch,open",
      "offline: no network; fetch: fetch_url only; open: unrestricted"),

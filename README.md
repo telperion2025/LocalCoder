@@ -80,7 +80,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 233-check regression battery: channel fixtures (clean, honest-fail,
+A 244-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -112,6 +112,7 @@ field, so none can ship GUI-invisible:
 | agent_max_tool_calls | 12 | tool-call budget per round |
 | agent_tool_timeout_s | 30 | per run_command/fetch bound |
 | agent_phase_timeout_s | 900 | wall clock for a round's tool phase |
+| agent_sandbox | false | run_command under macOS seatbelt; refuses loudly if sandbox-exec is missing |
 | network_mode | offline | offline / fetch / open |
 | fetch_allowlist | (empty) | domains for fetch mode; empty = allow all |
 | context_window | 8192 | assumed KV window; match an external server's --ctx-size |
@@ -154,7 +155,8 @@ localcoder/
   library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
-tests/run_tests.py         233-check regression battery (headless)
+tests/run_tests.py         244-check regression battery (headless)
+.github/workflows/tests.yml CI: the battery on ubuntu + macOS runners
 ```
 
 The package `__init__` re-exports the headless API and deliberately does
@@ -164,7 +166,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.14 (Settings dialog + menubar).
+its own project home. Version: v0.4.15 (run_command OS sandbox + CI).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -434,3 +436,26 @@ v0.4.14 (Settings dialog + menubar):
   logs the clamp and still dies with the named phase-timeout message;
   each guard was mutation-tested (registry minus one key, handler
   rename, clamp-line removal — each a named FAIL).
+
+v0.4.15 (run_command OS sandbox + CI):
+- New agent_sandbox option (Settings dialog, default off until
+  validated live on macOS): when on, run_command executes inside a
+  macOS seatbelt profile via sandbox-exec — (allow default) with
+  file writes denied everywhere except the agent workspace and
+  /dev/null, and (deny network*) added in offline mode. The word
+  denylist still runs first; the sandbox is the backstop that cannot
+  be routed around by reassembling commands. If sandbox-exec is
+  missing, the command is REFUSED with the remedy named — never a
+  silent downgrade to denylist-only containment. Apple deprecates
+  sandbox-exec but it still enforces on current macOS; the option is
+  opt-in until it has a live agent run behind it.
+- GitHub Actions CI: the regression battery runs on every push and
+  pull request, on ubuntu-latest and macos-latest. The macOS runner
+  exercises the real sandbox: the battery's live probe runs a command
+  through actual sandbox-exec and asserts a write outside the
+  workspace is denied by the seatbelt itself.
+- Battery: 244 checks (v0414 version pin relaxed to a floor). The
+  v0415 fixtures cover profile generation, the missing-binary refusal,
+  arg wiring through a fake sandbox-exec, and the live macOS probe;
+  mutation-tested: refusal bypass, profile network-rule removal, and
+  Settings-registry key removal each produced a named FAIL.

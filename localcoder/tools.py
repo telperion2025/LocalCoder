@@ -2,6 +2,7 @@
 Every tool failure is returned as ERROR: text the model can read;
 nothing raises, nothing hangs, nothing leaves the workspace."""
 import os
+import shutil
 import subprocess
 import urllib.parse
 import urllib.request
@@ -157,6 +158,44 @@ def _safe_path(ws, rel):
     return p
 
 
+def _find_sandbox_exec():
+    """The macOS seatbelt frontend, if present. Tests patch this so the
+    arg-wiring fixtures are deterministic on any platform."""
+    return shutil.which("sandbox-exec")
+
+
+def _sandbox_profile(ws, network_mode):
+    """v0.4.15: an OS-level containment profile for run_command.
+
+    Deny-by-exception under (allow default): all writes denied except
+    inside the agent workspace (and /dev/null); network fully denied
+    in offline mode (the fetch_url tool is the only audited egress
+    in fetch mode, and it runs OUTSIDE this sandbox; in open mode the
+    user has already accepted unrestricted network). Apple deprecates
+    sandbox-exec but it still enforces on current macOS; the README
+    says so honestly."""
+    rules = ["(version 1)", "(allow default)",
+             f'(allow file-write* (subpath (string "{ws}")))',
+             '(allow file-write* (literal "/dev/null"))',
+             '(deny file-write*)']
+    if network_mode == "offline":
+        rules.insert(2, "(deny network*)")
+    return "\n".join(rules) + "\n"
+
+
+def _run_sandboxed(ws, cfg, command, timeout):
+    """Run the command under the seatbelt profile. Returns
+    (code, out, timed_out) or None if the sandbox was refused (the
+    caller names the refusal — never run uncontained)."""
+    binary = _find_sandbox_exec()
+    if not binary:
+        return None
+    profile = _sandbox_profile(os.path.abspath(ws),
+                               cfg.get("network_mode", "offline"))
+    return _run([binary, "-p", profile, "/bin/bash", "-c", command],
+                timeout, cwd=ws)
+
+
 def tool_execute(*, ws, cfg, name, args):
     """Bounded, loud execution of one tool call. Keyword-only so a
     swapped-argument bug is an interpreter error, not a silent one
@@ -264,8 +303,26 @@ def tool_execute(*, ws, cfg, name, args):
             budget = int(cfg["agent_tool_timeout_s"])
             timeout = max(1, min(int(args.get("timeout_s") or 20),
                                  budget))
-            code, out, timed_out = _run(["bash", "-c", args["command"]],
-                                        timeout, cwd=ws)
+            # v0.4.15: OS-level containment. When agent_sandbox is on,
+            # the command runs under macOS seatbelt (workspace-only
+            # writes, no network in offline mode). If the sandbox
+            # binary is missing the command is REFUSED, never silently
+            # downgraded to the word-denylist alone.
+            if cfg.get("agent_sandbox"):
+                res = _run_sandboxed(ws, cfg, args["command"], timeout)
+                if res is None:
+                    return ("ERROR: agent_sandbox is enabled but "
+                            "sandbox-exec (macOS seatbelt) was not "
+                            "found — refusing to run the command "
+                            "uncontained. Set agent_sandbox=false in "
+                            "Settings to accept word-denylist-only "
+                            "containment, or run on macOS where "
+                            "sandbox-exec exists.")
+                code, out, timed_out = res
+            else:
+                code, out, timed_out = _run(
+                    ["bash", "-c", args["command"]],
+                    timeout, cwd=ws)
             head = f"exit={code}" + (" — TIMED OUT after "
                                     f"{timeout}s" if timed_out else "")
             return _clip(head + "\n" + (out or "(no output)"))

@@ -4,7 +4,7 @@ import os
 import sys
 
 APP_NAME = "LocalCoder"
-APP_VERSION = "0.4.14"
+APP_VERSION = "0.4.15"
 
 # --------------------------------------------------------------------------
 # Config
@@ -30,6 +30,7 @@ DEFAULT_CONFIG = {
     "agent_max_tool_calls": 12,     # per round, not per run
     "agent_tool_timeout_s": 30,     # per run_command tool call
     "agent_phase_timeout_s": 900,   # wall clock for one round's tool phase
+    "agent_sandbox": False,           # run_command under macOS seatbelt; refuse when sandbox-exec is missing (v0.4.15)
     # --- network policy (v0.3) ---
     # "offline": no network of any kind (denylist on run_command,
     #   fetch_url not offered). "fetch": run_command still denylisted,
