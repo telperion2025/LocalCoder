@@ -50,6 +50,7 @@ DEFAULT_CONFIG = {
     "server_ctx": 8192,               # passed as --ctx-size
 }
 
+
 def load_config():
     cfg = dict(DEFAULT_CONFIG)
     path = os.path.expanduser(f"~/.{APP_NAME}.json")
@@ -69,6 +70,7 @@ def load_config():
         except (OSError, ValueError):
             pass
     return cfg
+
 
 def save_config(cfg):
     path = os.path.expanduser(f"~/.{APP_NAME}.json")

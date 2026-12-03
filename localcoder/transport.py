@@ -14,6 +14,7 @@ def http_json(method, url, payload, api_key, timeout_s):
         body = resp.read().decode("utf-8", errors="replace")
     return json.loads(body) if body else {}
 
+
 def list_models(cfg, timeout_s=10):
     """v0.4.9: the model names resident on the endpoint.
 
@@ -46,6 +47,7 @@ def check_identity(cfg, timeout_s=10):
                    f"one of the resident models {names}. "
                    "Start the right model or press Check server to "
                    "auto-set the model name.")
+
 
 def chat(cfg, messages, timeout_s, tools=None):
     url = cfg["endpoint"].rstrip("/") + "/chat/completions"
