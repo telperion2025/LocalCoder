@@ -80,7 +80,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 187-check regression battery: channel fixtures (clean, honest-fail,
+A 194-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -145,7 +145,7 @@ localcoder/
   library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
-tests/run_tests.py         187-check regression battery (headless)
+tests/run_tests.py         194-check regression battery (headless)
 ```
 
 The package `__init__` re-exports the headless API and deliberately does
@@ -155,7 +155,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.10 (stop honesty).
+its own project home. Version: v0.4.11 (self-test exemplar).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -328,4 +328,23 @@ v0.4.10 (stop honesty):
 - Battery: 187 checks; the v0.4.10 fixtures were mutation-tested
   (dead-path probe, localhost sync, check hint — each revert produced
   a named FAIL).
+
+v0.4.11 (self-test exemplar):
+- The system prompt now carries a worked EXEMPLAR self-test: a
+  compact io/contextlib.redirect_stdout capture pattern, single-token
+  test names, and a summary computed from real counters. Both live
+  Ministral runs (20261203-181044 and -182136) burned most of their
+  rounds on exactly these three protocol details despite the verbal
+  spec; a concrete example is the standard small-model cure. The
+  exemplar is a separate constant appended in build_messages, so
+  SYSTEM_PROMPT.format() is untouched (its {self_test_arg} slot
+  remains the only brace risk); the exemplar's own argument is
+  substituted from config each round.
+- The malformed-verdict foul now names the actual rule: test names
+  are ONE token, no spaces ('PASS basic_print', not 'PASS Basic
+  print'). The old wording ("no further text") never said what a
+  name may contain, and live rounds were lost to spaced names.
+- Battery: 194 checks; the v0411 fixtures were mutation-tested
+  (exemplar removal, sentinel-substitution removal, foul-wording
+  revert — each produced named FAILs).
 

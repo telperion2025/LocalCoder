@@ -435,6 +435,7 @@ def main():
     test_server(cfg)
     test_v049_fixes(cfg)
     test_v0410_fixes(cfg)
+    test_v0411_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -1638,6 +1639,69 @@ def test_v0410_fixes(cfg):
           "def _post_stop_probe" in ssrc
           and ssrc.count("_post_stop_probe(handle, log)") == 4,
           "post-stop probe not wired into every stop path")
+
+
+def test_v0411_fixes(cfg):
+    """v0.4.11: the self-test protocol gets a worked example in the
+    system prompt (both live runs burned rounds on protocol details),
+    and the malformed-verdict foul names the single-token rule."""
+    print("v0.4.11 exemplar + single-token foul")
+    import localcoder.prompts as P
+
+    # 1. the exemplar ships in the system prompt, every round, with
+    # the sentinel replaced by the configured self-test argument
+    base = dict(cfg)
+    msgs = P.build_messages(base, "write a function", "", 1, [])
+    sysc = msgs[0]["content"]
+    check("v0411:exemplar-in-round1",
+          "EXEMPLAR self-test" in sysc
+          and "redirect_stdout" in sysc
+          and "__SELF_TEST_ARG__" not in sysc
+          and base["self_test_arg"] in sysc[-1200:],
+          "exemplar missing or sentinel unsubstituted")
+    msgs3 = P.build_messages(base, "write a function", "", 3, ["err"])
+    check("v0411:exemplar-in-round3",
+          "EXEMPLAR self-test" in msgs3[0]["content"],
+          "exemplar missing on later rounds")
+    check("v0411:exemplar-protocol-lessons",
+          "returns None" in sysc and "never 'Basic print'" in sysc
+          and "never hardcoded" in sysc,
+          "exemplar must teach print-returns-None, single-token "
+          "names, computed summary")
+
+    # 2. the exemplar must survive .format(): build_messages must
+    # not raise (braces live outside SYSTEM_PROMPT)
+    try:
+        P.build_messages(base, "b", "", 1, [])
+        ok_fmt = True
+    except Exception:
+        ok_fmt = False
+    check("v0411:build-messages-no-crash", ok_fmt,
+          "exemplar broke SYSTEM_PROMPT.format")
+
+    # 3. a spaced test name gets the NEW foul wording (single token
+    # named explicitly) through a real self-test run
+    src = ("import sys\n"
+           "def t():\n"
+           "    print('PASS Basic print')\n"
+           "    print('PASS=1 | FAIL=0')\n"
+           "if '--self-test' in sys.argv:\n"
+           "    t()\n")
+    f = _tmpfile(src)
+    verdict, fb = h.channel_selftest(f, cfg)
+    os.unlink(f)
+    joined = "\n".join(fb)
+    check("v0411:spaced-name-foul-verdict",
+          verdict == "fail" and "malformed" in joined,
+          f"verdict={verdict}")
+    check("v0411:spaced-name-foul-names-rule",
+          "ONE token" in joined and "'PASS basic_print'" in joined
+          and "not 'PASS Basic print'" in joined,
+          joined[-200:])
+
+    # 4. version
+    check("v0411:version-bumped",
+          h.APP_VERSION == "0.4.11", h.APP_VERSION)
 
 
 if __name__ == "__main__":

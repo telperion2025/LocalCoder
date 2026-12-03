@@ -4,7 +4,7 @@ import os
 import sys
 
 APP_NAME = "LocalCoder"
-APP_VERSION = "0.4.10"
+APP_VERSION = "0.4.11"
 
 # --------------------------------------------------------------------------
 # Config

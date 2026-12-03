@@ -29,6 +29,44 @@ SYSTEM_PROMPT = (
     "the program compact: under about 150 lines including its self-test."
 )
 
+SELF_TEST_EXEMPLAR = (
+    "\n\nEXEMPLAR self-test — copy this exact shape (substitute your "
+    "own code and test names). It shows the three things small "
+    "programs most often get wrong: capturing printed output, "
+    "single-token test names, and a computed summary line:\n"
+    "```python\n"
+    "import sys\n"
+    "import io\n"
+    "import contextlib\n"
+    "\n"
+    "def run_tests():\n"
+    "    passed = 0\n"
+    "    failed = 0\n"
+    "    captured = io.StringIO()\n"
+    "    with contextlib.redirect_stdout(captured):\n"
+    "        do_the_thing()   # call the code under test\n"
+    "    out = captured.getvalue().strip()\n"
+    "    if out == \"the expected output\":\n"
+    "        passed += 1\n"
+    "        print(\"PASS do_the_thing\")\n"
+    "    else:\n"
+    "        failed += 1\n"
+    "        print(f\"FAIL do_the_thing: expected 'the expected output', \"\n"
+    "              f\"got '{out}'\")\n"
+    "    print(f\"PASS={passed} | FAIL={failed}\")\n"
+    "\n"
+    "if __SELF_TEST_ARG__ in sys.argv:\n"
+    "    run_tests()\n"
+    "```\n"
+    "Notes: if the brief says the program must PRINT, the print call "
+    "returns None — never compare its return value to a string; "
+    "capture stdout with contextlib.redirect_stdout as above. Test "
+    "names are ONE token (letters, digits, dots, hyphens, "
+    "underscores): 'basic_print', never 'Basic print'. The final "
+    "summary must be computed from real counters, never hardcoded."
+)
+
+
 
 AGENT_PROMPT_ADDENDUM = (
     "\n\nAGENT MODE: you have tools — list_files, read_file, write_file, "
@@ -122,6 +160,11 @@ def build_messages(cfg, brief, doc_material, round_no, previous_errors):
         {"role": "system",
          "content": (SYSTEM_PROMPT.format(
              self_test_arg=cfg["self_test_arg"])
+             # v0.4.11: a worked example of the self-test protocol.
+             # The verbal spec alone lost whole rounds in both live
+             # runs (20261203-181044, 20261203-182136).
+             + SELF_TEST_EXEMPLAR.replace(
+                 "__SELF_TEST_ARG__", cfg["self_test_arg"])
              + (AGENT_PROMPT_ADDENDUM if cfg.get("agent_mode") else "")
              + (_network_clause(cfg) if cfg.get("agent_mode") else "")
              + _library_clause(cfg))},

@@ -144,9 +144,14 @@ def channel_selftest(path, cfg):
                          "burying it inside a PASS line is a foul:")
             lines.extend(rigged[:10])
         if malformed:
-            lines.append("Verdict lines must be exactly 'PASS <name>' with "
-                         "no further text (descriptions belong in the test "
-                         "name, not on the verdict line). These lines are "
+            # v0.4.11: the old wording said "no further text" but never
+            # named the real rule — single-token names. Both live runs
+            # (20261203-*) burned rounds on 'PASS Basic print'.
+            lines.append("Verdict lines must be exactly 'PASS <name>' "
+                         "where <name> is ONE token — letters, digits, "
+                         "dots, hyphens or underscores only, no spaces "
+                         "('PASS basic_print', not 'PASS Basic print') — "
+                         "and nothing after the name. These lines are "
                          "malformed:")
             lines.extend(malformed[:10])
         return "fail", lines
