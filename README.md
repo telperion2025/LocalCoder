@@ -80,7 +80,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 244-check regression battery: channel fixtures (clean, honest-fail,
+A 249-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -155,7 +155,7 @@ localcoder/
   library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
-tests/run_tests.py         244-check regression battery (headless)
+tests/run_tests.py         249-check regression battery (headless)
 .github/workflows/tests.yml CI: the battery on ubuntu + macOS runners
 ```
 
@@ -166,7 +166,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.15 (run_command OS sandbox + CI).
+its own project home. Version: v0.4.16 (loopback proxy bypass + battery crash guards).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -437,6 +437,35 @@ v0.4.14 (Settings dialog + menubar):
   each guard was mutation-tested (registry minus one key, handler
   rename, clamp-line removal — each a named FAIL).
 
+v0.4.16 (loopback proxy bypass + battery crash guards):
+- Root cause of the first macOS CI failure (run 47198919628): the
+  GitHub runner exports http_proxy with no no_proxy exception for
+  127.0.0.1, so urllib's default opener sent the loopback health
+  probe to a dead proxy for 8 seconds while the server was healthy.
+  The same failure mode hits any user behind a corporate proxy. Fix:
+  loopback traffic (127.0.0.1, localhost, ::1) never goes through
+  environment proxies, in both the health probe (server.py) and the
+  API transport (transport.py); remote endpoints still honor env
+  proxies.
+- start_server now names its first probe error ("First probe error:
+  ...") instead of a blind "not healthy after Ns" — the cause is
+  never silent.
+- A failed server start used to crash the battery with an
+  AttributeError, killing 190 checks in a traceback (the exact
+  doctrine violation the harness exists to prevent). The battery now
+  treats a failed start as named FAILs ("no healthy server: start
+  failed") and runs on. The same guard covers the foreign-listener
+  path, where a healthy-start can pass on someone else's server
+  while the fake's .argv file was never written.
+- Battery: 249 checks. New v0416 fixtures: a real local HTTP server
+  behind hostile proxy env (probe and transport must both bypass),
+  loopback classification, first-error naming, and a sabotaged
+  start_server run proving the battery FAILs by name instead of
+  crashing. Mutation-tested: probe bypass removal, transport bypass
+  removal, and crash-guard removal each produce the named FAIL (the
+  transport mutation initially crashed the fixture itself — the
+  fixture was then hardened to be crash-proof too).
+
 v0.4.15 (run_command OS sandbox + CI):
 - New agent_sandbox option (Settings dialog, default off until
   validated live on macOS): when on, run_command executes inside a
@@ -454,8 +483,9 @@ v0.4.15 (run_command OS sandbox + CI):
   exercises the real sandbox: the battery's live probe runs a command
   through actual sandbox-exec and asserts a write outside the
   workspace is denied by the seatbelt itself.
-- Battery: 244 checks (v0414 version pin relaxed to a floor). The
-  v0415 fixtures cover profile generation, the missing-binary refusal,
-  arg wiring through a fake sandbox-exec, and the live macOS probe;
+- Battery: 244 checks at v0.4.15 (v0414 version pin relaxed to a
+  floor). The v0415 fixtures cover profile generation, the
+  missing-binary refusal, arg wiring through a fake sandbox-exec,
+  and the live macOS probe;
   mutation-tested: refusal bypass, profile network-rule removal, and
   Settings-registry key removal each produced a named FAIL.

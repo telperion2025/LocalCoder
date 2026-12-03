@@ -1,6 +1,20 @@
 """HTTP transport to the llama-server / OpenAI-compatible endpoint."""
 import json
+import urllib.parse
 import urllib.request
+
+# v0.4.16: loopback endpoints never go through an env proxy (the
+# corporate-proxy user and the CI runner share this failure mode).
+# Remote endpoints keep honoring the environment's proxies.
+_NO_PROXY = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}))
+
+def _is_loopback(url):
+    try:
+        host = urllib.parse.urlsplit(url).hostname or ""
+    except ValueError:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
 
 def http_json(method, url, payload, api_key, timeout_s):
     req = urllib.request.Request(url, method=method)
@@ -10,7 +24,11 @@ def http_json(method, url, payload, api_key, timeout_s):
     data = None
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
-    with urllib.request.urlopen(req, data=data, timeout=timeout_s) as resp:
+    if _is_loopback(url):
+        open_cm = _NO_PROXY.open(req, data=data, timeout=timeout_s)
+    else:
+        open_cm = urllib.request.urlopen(req, data=data, timeout=timeout_s)
+    with open_cm as resp:
         body = resp.read().decode("utf-8", errors="replace")
     return json.loads(body) if body else {}
 

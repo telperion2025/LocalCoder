@@ -14,6 +14,16 @@ import threading
 import time
 import urllib.request
 
+# v0.4.16: health probes NEVER go through an env proxy. The 2026-12-03
+# CI run (macos-26 arm64) died exactly here: the runner sets http_proxy
+# and its env lacks a no_proxy exception for 127.0.0.1, so every probe
+# was routed into a dead proxy ("Connection refused") for the whole
+# start window while the server was healthy the entire time. A user
+# with corporate proxy env vars would hit the same wall. Localhost
+# probes always connect directly.
+_NO_PROXY = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}))
+
 HEALTH_TIMEOUT_S = 2          # per-probe bound
 OUT_TAIL_BYTES = 200_000      # server stderr kept (tail) for naming
 
@@ -37,7 +47,7 @@ def _probe(port):
     """(healthy, message) for GET /v1/models on the port."""
     url = f"http://127.0.0.1:{port}/v1/models"
     try:
-        with urllib.request.urlopen(url, timeout=HEALTH_TIMEOUT_S) as r:
+        with _NO_PROXY.open(url, timeout=HEALTH_TIMEOUT_S) as r:
             body = json.loads(r.read().decode("utf-8", errors="replace"))
         ids = [i.get("id") for i in body.get("data", [])
                if isinstance(i, dict) and i.get("id")]
@@ -146,6 +156,7 @@ def start_server(cfg, log_fn):
     except (TypeError, ValueError):
         timeout = 180
     t0 = time.time()
+    first_err = None  # v0.4.16: a blind "not healthy" hides the cause
     while time.time() - t0 < timeout:
         if proc.poll() is not None:
             tail = box.get("buf", "").strip()[-1500:]
@@ -159,10 +170,13 @@ def start_server(cfg, log_fn):
                 + (" (CPU-only)" if cfg.get("server_cpu_only", True)
                    else ""))
             return ServerHandle(proc, port)
+        if first_err is None:
+            first_err = _msg
         time.sleep(1)
     # bounded wait exceeded: kill what we started, name it
     stop_server(ServerHandle(proc, port), log_fn=log)
     log(f"SERVER NOT STARTED: not healthy after {timeout}s — killed. "
+        f"First probe error: {first_err or '(probe never ran)'}. "
         f"Last output:\n{box.get('buf', '').strip()[-1500:] or '(none)'}")
     return None
 

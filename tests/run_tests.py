@@ -440,6 +440,7 @@ def main():
     test_v0413_fixes(cfg)
     test_v0414_fixes(cfg)
     test_v0415_fixes(cfg)
+    test_v0416_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -1373,16 +1374,29 @@ def test_server(cfg):
         hnd = start_server(scfg(port, binp), logs.append)
         check("srv:healthy-start", hnd is not None and hnd.alive(),
               "; ".join(logs)[-100:])
-        argv = eval(open(binp + ".argv").read())  # written by the fake
-        check("srv:cpu-flag", "--n-gpu-layers" in argv
-              and argv[argv.index("--n-gpu-layers") + 1] == "0",
-              repr(argv)[:90])
-        check("srv:ctx-passed", "--ctx-size" in argv
-              and argv[argv.index("--ctx-size") + 1] == "4096",
-              repr(argv)[:90])
-        ok = stop_server(hnd, log_fn=logs.append)
-        check("srv:clean-stop", ok and not hnd.alive(),
-              f"ok={ok} alive={hnd.alive()}")
+        # v0.4.16: start failure used to crash the battery with
+        # AttributeError (CI run 47198919628, macos-26 arm64: proxy-
+        # poisoned probe -> start returned None -> 190 checks died in
+        # a traceback). A crashed battery is a named FAIL, never a
+        # traceback: name the dependents and run on.
+        # (also hnd.external: a foreign listener on the port makes
+        # healthy-start pass while the .argv file was never written —
+        # same crash class, found when a stray fake held 18100)
+        if hnd is None or hnd.external or not hnd.alive():
+            for _n in ("srv:cpu-flag", "srv:ctx-passed",
+                       "srv:clean-stop"):
+                check(_n, False, "no healthy server: start failed")
+        else:
+            argv = eval(open(binp + ".argv").read())  # written by the fake
+            check("srv:cpu-flag", "--n-gpu-layers" in argv
+                  and argv[argv.index("--n-gpu-layers") + 1] == "0",
+                  repr(argv)[:90])
+            check("srv:ctx-passed", "--ctx-size" in argv
+                  and argv[argv.index("--ctx-size") + 1] == "4096",
+                  repr(argv)[:90])
+            ok = stop_server(hnd, log_fn=logs.append)
+            check("srv:clean-stop", ok and not hnd.alive(),
+                  f"ok={ok} alive={hnd.alive()}")
 
         # 2. GPU allowed: no CPU flag
         port = base_port + 1
@@ -1390,10 +1404,14 @@ def test_server(cfg):
         _fake_server_bin(binp, "healthy", port)
         hnd = start_server(scfg(port, binp, server_cpu_only=False),
                            lambda m: None)
-        argv = eval(open(binp + ".argv").read())
-        check("srv:gpu-allowed-no-flag", "--n-gpu-layers" not in argv,
-              repr(argv)[:90])
-        stop_server(hnd)
+        if hnd is None:  # v0.4.16: named FAIL, not an argv crash
+            check("srv:gpu-allowed-no-flag", False,
+                  "no healthy server: start failed")
+        else:
+            argv = eval(open(binp + ".argv").read())
+            check("srv:gpu-allowed-no-flag", "--n-gpu-layers" not in argv,
+                  repr(argv)[:90])
+            stop_server(hnd)
 
         # 3. dies during startup: named with its last words
         binp = os.path.join(td, "dies")
@@ -1582,13 +1600,18 @@ def test_v0410_fixes(cfg):
         check("v0410:healthy-start",
               hnd is not None and hnd.alive(),
               "; ".join(logs)[-100:])
-        stop_server(hnd, log_fn=logs.append)
-        check("v0410:quiet-stop-no-orphan-note",
-              not any("still answering" in l for l in logs),
-              "; ".join(logs)[-120:])
-        check("v0410:stopped-line-named",
-              any("stopped (exit" in l for l in logs),
-              "; ".join(logs)[-120:])
+        if hnd is None:  # v0.4.16: named FAIL, not a crash
+            for _n in ("v0410:quiet-stop-no-orphan-note",
+                       "v0410:stopped-line-named"):
+                check(_n, False, "no healthy server: start failed")
+        else:
+            stop_server(hnd, log_fn=logs.append)
+            check("v0410:quiet-stop-no-orphan-note",
+                  not any("still answering" in l for l in logs),
+                  "; ".join(logs)[-120:])
+            check("v0410:stopped-line-named",
+                  any("stopped (exit" in l for l in logs),
+                  "; ".join(logs)[-120:])
 
         # 2. dead proc + a foreign listener on the port: named, and
         # the foreign server is NOT killed
@@ -2139,8 +2162,127 @@ def test_v0415_fixes(cfg):
               "probe covered on macOS runners instead")
 
     # -- 7. version pin (newest fixture owns the exact pin) ----------
-    check("v0415:version-bumped", h.APP_VERSION == "0.4.15",
+    # exact pin moved to the v0.4.16 fixture
+    check("v0415:version-at-least-0415",
+          tuple(int(x) for x in h.APP_VERSION.split(".")) >= (0, 4, 15),
           h.APP_VERSION)
+
+
+def test_v0416_fixes(cfg):
+    """v0.4.16: CI run 47198919628 (macos-26 arm64) failed and then
+    CRASHED. Root cause: the GitHub runner exports http_proxy with no
+    no_proxy exception for 127.0.0.1, so urllib's default opener sent
+    the loopback health probe to a dead proxy for 8s while the server
+    was healthy — start_server returned None and the battery died in
+    a traceback instead of naming the failure. Three fixes: loopback
+    traffic never uses env proxies; start failures name their first
+    probe error; the battery treats a failed start as named FAILs,
+    never a crash."""
+    print("v0.4.16 loopback-proxy bypass + crash guards")
+    import http.server
+    import threading
+    from localcoder import transport as T
+    import localcoder.server as S
+
+    # -- 1. a real local server behind hostile proxy env -----------
+    class _H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps(
+                {"data": [{"id": "proxy-fixture-model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _H)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    saved = {k: os.environ.get(k) for k in
+             ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY",
+              "no_proxy", "NO_PROXY")}
+    try:
+        for k in ("http_proxy", "https_proxy", "HTTP_PROXY",
+                  "HTTPS_PROXY"):
+            os.environ[k] = "http://127.0.0.1:9"   # dead proxy
+        for k in ("no_proxy", "NO_PROXY"):
+            os.environ.pop(k, None)
+
+        ok, msg = S._probe(port)
+        check("v0416:probe-ignores-proxy-env", ok,
+              f"probe said: {msg!r} (hostile proxy env must not "
+              f"poison a loopback health check)")
+
+        # crash-proof: a regression here must be a named FAIL, never
+        # a traceback out of the battery (mutation testing caught the
+        # fixture itself crashing on HTTPError 403 from the dead proxy)
+        try:
+            resp = T.http_json("GET",
+                               f"http://127.0.0.1:{port}/v1/models",
+                               None, "", 5)
+            ids = [i.get("id") for i in resp.get("data", [])]
+            err = ""
+        except Exception as exc:             # noqa: BLE001
+            ids, err = [], repr(exc)
+        check("v0416:transport-loopback-bypass",
+              "proxy-fixture-model" in ids,
+              f"{err or repr(ids)[:100]} (loopback traffic must "
+              f"bypass env proxies)")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        srv.shutdown()
+
+    # -- 2. loopback classification ---------------------------------
+    check("v0416:loopback-classification",
+          T._is_loopback("http://127.0.0.1:8080/v1/models")
+          and T._is_loopback("http://localhost:8080/x")
+          and T._is_loopback("http://[::1]:8080/x")
+          and not T._is_loopback("http://example.com/x")
+          and not T._is_loopback("http://192.168.0.1/x"),
+          "127.0.0.1/localhost/::1 are loopback; hosts are not")
+
+    # -- 3. start failure names its first probe error --------------
+    ssrc = open(os.path.join(ROOT, "localcoder", "server.py")).read()
+    check("v0416:first-probe-error-named",
+          "first_err" in ssrc and "First probe error" in ssrc,
+          "'not healthy after Ns' alone hides the cause")
+
+    # -- 4. a start failure FAILS the battery, never crashes it ----
+    g = sys.modules[__name__].__dict__
+    pre = (g["PASS"], g["FAIL"], list(g["FAILURES"]))
+    real_start = S.start_server
+    S.start_server = lambda *a, **k: None
+    try:
+        crashed = None
+        try:
+            test_server(cfg)
+        except Exception as exc:            # noqa: BLE001
+            crashed = exc
+        check("v0416:start-failure-no-crash", crashed is None,
+              f"battery crashed: {crashed!r} — a crashed battery is "
+              f"a named FAIL, never a traceback")
+        check("v0416:start-failure-named",
+              "srv:clean-stop" in g["FAILURES"],
+              "dependent checks must be named FAILs")
+    finally:
+        S.start_server = real_start
+        # undo the deliberately-induced failures so the battery's own
+        # verdict reflects reality, not the fixture's sabotage
+        g["PASS"], g["FAIL"] = pre[0], pre[1]
+        g["FAILURES"][:] = pre[2]
+
+    # -- 5. version pin (newest fixture owns the exact pin) --------
+    check("v0416:version-bumped", h.APP_VERSION == "0.4.16",
+          h.APP_VERSION)
+
 
 
 if __name__ == "__main__":
