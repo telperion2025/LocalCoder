@@ -1,1 +1,1548 @@
-PLACEHOLDER_TESTS
+#!/usr/bin/env python3
+"""LocalCoder regression battery.
+
+Run from the repo root:  python3 tests/run_tests.py
+
+Covers the three verification channels (verdict-line anti-rigging,
+watchdogs, crash naming), the agent tool layer (workspace confinement,
+bounded commands, budget refusal, scripted end-to-end agent loop), and
+the v0.3 network policy (denylist, fetch_url allowlist, offline
+hallucination guard).
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+import localcoder as h  # noqa: E402
+
+PASS = FAIL = 0
+FAILURES = []
+
+
+def check(name, cond, detail=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  ok   {name}")
+    else:
+        FAIL += 1
+        print(f"  FAIL {name} {detail}")
+        FAILURES.append(name)
+
+
+def _tmpfile(src):
+    with tempfile.NamedTemporaryFile("w", suffix=".py",
+                                     delete=False) as f:
+        f.write(src)
+        return f.name
+
+
+def channel(tag, src, cfg, expect):
+    p = _tmpfile(src)
+    verdict, _fb = h.channel_selftest(p, cfg)
+    check(f"channel:{tag} -> {expect}", verdict == expect,
+          f"got {verdict}")
+    os.unlink(p)
+
+
+def test_channels(cfg):
+    print("verification channels")
+    channel("good", "import sys\n"
+             "if '--self-test' in sys.argv:\n"
+             "    print('PASS alpha')\n    print('PASS beta')\n"
+             "    print('PASS=2 | FAIL=0')\n", cfg, "clean")
+    channel("primes-style", "import sys\n"
+             "if '--self-test' in sys.argv:\n"
+             "    print('PASS test_1')\n    print('PASS test_2')\n"
+             "    print('PASS=2 | FAIL=0')\n", cfg, "clean")
+    channel("honest-fail", "import sys\n"
+             "if '--self-test' in sys.argv:\n"
+             "    print('PASS a')\n"
+             "    print('FAIL b: expected 1, got 2')\n"
+             "    print('PASS=1 | FAIL=1')\n", cfg, "fail")
+    channel("rigged", "import sys\n"
+             "if '--self-test' in sys.argv:\n"
+             "    print('PASS a: works PASS')\n"
+             "    print('PASS b: also FAIL: expected True, got False')\n"
+             "    print('PASS=2 | FAIL=0')\n", cfg, "fail")
+    channel("summary-mismatch", "import sys\n"
+             "if '--self-test' in sys.argv:\n"
+             "    print('PASS a')\n    print('PASS b')\n"
+             "    print('PASS=7 | FAIL=0')\n", cfg, "fail")
+    channel("literal-placeholders", "import sys\n"
+             "if '--self-test' in sys.argv:\n"
+             "    print('PASS=<5> | FAIL=<5>')\n", cfg, "crashed")
+    channel("crash", "raise RuntimeError('boom')\n", cfg, "crashed")
+    channel("no-summary", "import sys\n"
+             "if '--self-test' in sys.argv:\n"
+             "    print('PASS alpha')\n", cfg, "fail")
+    channel("hang", "while True: pass\n",
+             dict(cfg, self_test_timeout_s=3), "timeout")
+    ok_lint, _msg = h.channel_lint(_tmpfile("x = (\n"), cfg)
+    check("channel:lint-refuses-bad-syntax", not ok_lint)
+    ok_lint, _msg = h.channel_lint(_tmpfile("print('fine')\n"), cfg)
+    check("channel:lint-accepts-clean", ok_lint)
+
+
+def test_tools(cfg):
+    print("agent tools")
+    ws = tempfile.mkdtemp(prefix="lcws-")
+    r = h.tool_execute(ws=ws, cfg=cfg, name="write_file",
+                       args={"path": "sub/a.txt",
+                             "content": "hello\nworld\n"})
+    check("tool:write", r.startswith("wrote"), r)
+    r = h.tool_execute(ws=ws, cfg=cfg, name="read_file",
+                       args={"path": "sub/a.txt"})
+    check("tool:read-numbered", "  1: hello" in r and "  2: world" in r, r)
+    r = h.tool_execute(ws=ws, cfg=cfg, name="edit_file",
+                       args={"path": "sub/a.txt", "old_string": "world",
+                             "new_string": "tools"})
+    check("tool:edit", r.startswith("edited"), r)
+    r = h.tool_execute(ws=ws, cfg=cfg, name="edit_file",
+                       args={"path": "sub/a.txt", "old_string": "nope",
+                             "new_string": "x"})
+    check("tool:edit-miss-is-error", r.startswith("ERROR"), r)
+    r = h.tool_execute(ws=ws, cfg=cfg, name="list_files", args={})
+    check("tool:list", "a.txt" in r, r)
+    r = h.tool_execute(ws=ws, cfg=cfg, name="read_file",
+                       args={"path": "../../etc/passwd"})
+    check("tool:escape-refused", r.startswith("ERROR"), r)
+    r = h.tool_execute(ws=ws, cfg=cfg, name="write_file",
+                       args={"path": "/tmp/lc-escape-test",
+                             "content": "x"})
+    check("tool:abs-escape-refused", r.startswith("ERROR"), r)
+    r = h.tool_execute(ws=tempfile.mkdtemp(prefix="lcws-"),
+                       cfg=dict(cfg, agent_tool_timeout_s=2),
+                       name="run_command", args={"command": "sleep 30"})
+    check("tool:command-timeout-named", "TIMED OUT" in r, r)
+    r = h.tool_execute(ws=ws, cfg=cfg, name="run_command",
+                       args={"command": "echo hi"})
+    check("tool:command-ok", "exit=0" in r and "hi" in r, r)
+    r = h.tool_execute(ws=ws, cfg=cfg, name="teleport", args={})
+    check("tool:unknown-tool-named", r.startswith("ERROR: unknown"), r)
+    try:
+        h.tool_execute(ws, cfg, "run_command", {"command": "echo x"})
+        check("tool:keyword-only-signature", False,
+              "positional call should have raised")
+    except TypeError:
+        check("tool:keyword-only-signature", True)
+
+
+GOOD_PROGRAM = """import sys
+if '--self-test' in sys.argv:
+    print('PASS alpha')
+    print('PASS=1 | FAIL=0')
+    sys.exit(0)
+print('done')
+"""
+
+
+def _scripted_run(cfg, seq, capture_tools=None):
+    """Shared scripted agent runner. Returns (logs, joined)."""
+    def fake_chat(c, m, t, tools=None):
+        if capture_tools is not None:
+            capture_tools.append(tools)
+        msg = seq.pop(0)
+        return (msg["content"], msg["usage"], msg["tool_calls"])
+
+    orig_chat, orig_ident = h.transport.chat, h.transport.check_identity
+    h.transport.chat = fake_chat
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "identity stubbed OK")
+    logs = []
+    try:
+        run = h.HarnessRun(cfg, "b", "", logs.append, lambda: None)
+        run.run()
+    finally:
+        h.transport.chat = orig_chat
+        h.transport.check_identity = orig_ident
+    return logs, "\n".join(logs)
+
+
+def test_agent_loop(cfg):
+    """End-to-end agent run with a scripted chat (no server needed)."""
+    print("agent loop (scripted)")
+    cfg = dict(cfg, agent_mode=True,
+               runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+               agent_max_tool_calls=4, round_cap=2)
+    seq = [
+        {"content": "", "usage": {"prompt_tokens": 10,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t1", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "program.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        {"content": "final", "usage": {"prompt_tokens": 20,
+                                       "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+    logs, joined = _scripted_run(cfg, seq)
+    check("agent:run-clean", "RUN CLEAN at round 1" in joined,
+          joined[-500:])
+    check("agent:tool-call-logged", "tool: write_file" in joined)
+    check("agent:agent-mode-logged", "agent mode: workspace" in joined)
+    ws_prog = None
+    for line in logs:
+        if "run directory:" in line:
+            ws_prog = os.path.join(
+                line.split("run directory:")[1].strip(), "round-1.py")
+    check("agent:artifact-written", ws_prog and os.path.exists(ws_prog))
+    if ws_prog and os.path.exists(ws_prog):
+        src = open(ws_prog).read()
+        check("agent:artifact-is-tool-written-program",
+              src == GOOD_PROGRAM, src[:80])
+
+
+def test_budget_refusal(cfg):
+    """Tool calls arriving after the budget is exhausted must be REFUSED,
+    not executed."""
+    print("agent budget refusal (scripted)")
+    cfg = dict(cfg, agent_mode=True,
+               runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+               agent_max_tool_calls=1, round_cap=2)
+    seq = [
+        {"content": "", "usage": {"prompt_tokens": 5,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t1", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "program.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        {"content": "", "usage": {"prompt_tokens": 5,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t2", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "rogue.py",
+                                          "content": "print('rogue')\n"})}}]},
+        {"content": "final", "usage": {"prompt_tokens": 5,
+                                       "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+    logs, joined = _scripted_run(cfg, seq)
+    check("budget:run-clean", "RUN CLEAN at round 1" in joined,
+          joined[-400:])
+    check("budget:refusal-logged", "tool call REFUSED" in joined)
+    run_dir = None
+    for line in logs:
+        if "run directory:" in line:
+            run_dir = line.split("run directory:")[1].strip()
+    rogue = os.path.join(run_dir or "", "ws", "rogue.py")
+    check("budget:rogue-call-not-executed",
+          not (run_dir and os.path.exists(rogue)))
+
+
+def test_malformed_tool_args(cfg):
+    """Malformed JSON in tool arguments is a named ERROR, not a crash."""
+    print("agent malformed tool args (scripted)")
+    cfg = dict(cfg, agent_mode=True,
+               runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+               agent_max_tool_calls=4, round_cap=2)
+    seq = [
+        {"content": "", "usage": {"prompt_tokens": 5,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t1", "type": "function",
+                         "function": {"name": "read_file",
+                                      "arguments": "{not json"}}]},
+        {"content": "", "usage": {"prompt_tokens": 5,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t2", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "program.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        {"content": "final", "usage": {"prompt_tokens": 5,
+                                       "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+    _logs, joined = _scripted_run(cfg, seq)
+    check("malformed:run-clean", "RUN CLEAN at round 1" in joined,
+          joined[-400:])
+    check("malformed:named-error", "HARNESS ERROR" not in joined)
+
+
+def test_process_group_kill(cfg):
+    """run_command's watchdog must kill the whole process group, so a
+    backgrounded child cannot outlive its parent shell."""
+    print("agent command process-group kill")
+    ws = tempfile.mkdtemp(prefix="lcws-")
+    r = h.tool_execute(ws=ws,
+                       cfg=dict(cfg, agent_tool_timeout_s=2),
+                       name="run_command",
+                       args={"command": "sleep 97 & echo started; sleep 98"})
+    check("kill:timeout-named", "TIMED OUT" in r, r)
+    linger = None
+    for _ in range(10):
+        code, out, _t = h._run(["pgrep", "-f", "sleep 97"], 5)
+        if code != 0 and code != 127:
+            linger = False
+            break
+        if code == 127:
+            linger = "pgrep unavailable — skipped"
+            break
+        time.sleep(0.3)
+    check("kill:no-orphan-child", linger is not None, str(linger))
+
+
+def test_network_policy(cfg):
+    print("network policy")
+    ws = tempfile.mkdtemp(prefix="lcws-")
+
+    # offline: network commands refused loudly, with the mode named
+    r = h.tool_execute(ws=ws, cfg=dict(cfg, network_mode="offline"),
+                       name="run_command",
+                       args={"command": "curl http://example.com"})
+    check("net:offline-curl-refused",
+          r.startswith("ERROR") and "offline" in r, r)
+    r = h.tool_execute(ws=ws, cfg=dict(cfg, network_mode="offline"),
+                       name="run_command",
+                       args={"command": "pip install requests"})
+    check("net:offline-pip-refused", r.startswith("ERROR"), r)
+    # offline: hallucinated fetch_url refused too (not offered, but
+    # small models may call it anyway)
+    r = h.tool_execute(ws=ws, cfg=dict(cfg, network_mode="offline"),
+                       name="fetch_url", args={"url": "http://x.example"})
+    check("net:offline-fetch-refused", r.startswith("ERROR") and
+          "offline" in r, r)
+    # fetch: run_command still denylisted
+    r = h.tool_execute(ws=ws, cfg=dict(cfg, network_mode="fetch"),
+                       name="run_command",
+                       args={"command": "wget http://example.com"})
+    check("net:fetch-wget-refused", r.startswith("ERROR") and
+          "fetch_url" in r, r)
+
+    # allowlist semantics
+    check("net:allowlist-subdomain",
+          h._domain_allowed("http://docs.python.org/3/", "python.org"))
+    check("net:allowlist-exact",
+          h._domain_allowed("http://python.org", "python.org"))
+    check("net:allowlist-denied",
+          not h._domain_allowed("http://evil.com/", "python.org"))
+    check("net:allowlist-empty-allows-all",
+          h._domain_allowed("http://anything.example/", ""))
+
+    # fetch: allowed domain goes through _http_get; refused domain
+    # never touches the network
+    seen = []
+
+    def fake_get(url, timeout_s, allowlist=""):
+        seen.append(url)
+        return 200, "x" * 9000
+
+    orig_get = h.tools._http_get
+    h.tools._http_get = fake_get
+    try:
+        r = h.tool_execute(ws=ws,
+                           cfg=dict(cfg, network_mode="fetch",
+                                    fetch_allowlist="example.com"),
+                           name="fetch_url",
+                           args={"url": "http://api.example.com/data"})
+        check("net:fetch-allowed-clipped",
+              "HTTP 200" in r and len(r) < 9000
+              and "...[truncated" in r, r[:120])
+        check("net:fetch-allowlist-guarded-network",
+              seen == ["http://api.example.com/data"], str(seen))
+        r = h.tool_execute(ws=ws,
+                           cfg=dict(cfg, network_mode="fetch",
+                                    fetch_allowlist="example.com"),
+                           name="fetch_url",
+                           args={"url": "http://evil.com/"})
+        check("net:fetch-denied-domain",
+              r.startswith("ERROR") and "allowlist" in r, r)
+        r = h.tool_execute(ws=ws,
+                           cfg=dict(cfg, network_mode="fetch"),
+                           name="fetch_url",
+                           args={"url": "ftp://evil.com/"})
+        check("net:fetch-https-only", r.startswith("ERROR"), r)
+    finally:
+        h.tools._http_get = orig_get
+
+    # offline agent runs must not even be offered fetch_url
+    offered = []
+    cfg2 = dict(cfg, agent_mode=True, network_mode="offline",
+                runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+                agent_max_tool_calls=4, round_cap=2)
+    seq = [
+        {"content": "", "usage": {"prompt_tokens": 5,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t1", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "program.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        {"content": "final", "usage": {"prompt_tokens": 5,
+                                       "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+    _logs, joined = _scripted_run(cfg2, seq, capture_tools=offered)
+    check("net:offline-offers-no-fetch-tool",
+          offered and all("fetch_url" not in
+                          (json.dumps(t) if t else "{}")
+                          for t in offered), str(offered)[:200])
+    # and the system prompt states the policy
+    msgs = h.build_messages(cfg2, "b", "", 1, [])
+    check("net:offline-clause-in-prompt",
+          "offline" in msgs[0]["content"])
+
+
+
+def test_docs_import(cfg):
+    """v0.3.1 latent bug guard: HTML import must not crash (the
+    modularisation once dropped docs.py's `import re`)."""
+    print("document import")
+    d = tempfile.mkdtemp(prefix="lcdocs-")
+    htm = os.path.join(d, "page.htm")
+    with open(htm, "w") as f:
+        f.write("<html><body><h1>Hello</h1><p>World   of   "
+                "spaces</p></body></html>")
+    text, err = h.read_document(htm, 6000)
+    check("docs:html-import-works",
+          err is None and "Hello" in text and "World" in text,
+          f"err={err} text={str(text)[:80]}")
+    txt = os.path.join(d, "note.txt")
+    with open(txt, "w") as f:
+        f.write("x" * 50)
+    text, err = h.read_document(txt, 10)
+    check("docs:budget-truncation", err is None and len(text) < 100
+          and "truncated" in text, str(err))
+
+def main():
+    cfg = dict(h.DEFAULT_CONFIG)
+    cfg["python_bin"] = sys.executable
+    test_channels(cfg)
+    test_docs_import(cfg)
+    test_tools(cfg)
+    test_agent_loop(cfg)
+    test_budget_refusal(cfg)
+    test_malformed_tool_args(cfg)
+    test_process_group_kill(cfg)
+    test_network_policy(cfg)
+    test_library(cfg)
+    test_v041_fixes(cfg)
+    test_v042_fixes(cfg)
+    test_cycle12(cfg)
+    test_cycle3(cfg)
+    test_round3(cfg)
+    test_cycle4(cfg)
+    test_cycle5(cfg)
+    test_server(cfg)
+    test_v049_fixes(cfg)
+    print(f"\n{PASS} passed, {FAIL} failed")
+    if FAIL:
+        print("FAILED:", ", ".join(FAILURES))
+        return 1
+    print("REGRESSION BATTERY GREEN")
+    return 0
+
+
+
+
+# ---- v0.4 library fixtures ------------------------------------------------
+
+import zipfile  # noqa: E402
+
+
+def test_library(cfg):
+    print("library retrieval")
+    corpus = tempfile.mkdtemp(prefix="lclib-")
+    db = os.path.join(corpus, "test-index.db")
+
+    # a corpus of one coding book, one retro spec, one example file,
+    # and one DRM-free-style EPUB (zip of xhtml, read natively)
+    with open(os.path.join(corpus, "python-cookbook.txt"), "w") as f:
+        f.write("Chapter 7: functools.lru_cache memoizes functions "
+                "with a maxsize argument. Chapter 8: itertools.groupby "
+                "groups sorted iterators.\n" * 3)
+    with open(os.path.join(corpus, "z80-datasheet.txt"), "w") as f:
+        f.write("The Z80 instruction set includes LD, JP and EX. "
+                "Interrupt mode 1 vectors to address 0x38.\n" * 3)
+    with open(os.path.join(corpus, "quicksort_example.py"), "w") as f:
+        f.write("def quicksort(items):\n    if len(items) <= 1:\n"
+                "        return items\n    pivot = items[0]\n")
+    epub = os.path.join(corpus, "clean-code.epub")
+    with zipfile.ZipFile(epub, "w") as zf:
+        zf.writestr("chapter1.xhtml",
+                    "<html><body><p>Functions should be small. "
+                    "Do one thing per function.</p></body></html>")
+
+    books, chunks, skipped = h.build_index(corpus, db)
+    check("lib:index-built", books == 4 and chunks > 0,
+          f"books={books} chunks={chunks} skipped={skipped}")
+    check("lib:no-skips", not skipped, str(skipped))
+    check("lib:index-ok", h.index_ok(db))
+
+    r = h.search_library(db, "lru_cache maxsize")
+    check("lib:search-hits", "python-cookbook" in r and ">>>" in r, r[:120])
+    check("lib:provenance-in-result", "chunk" in r, r[:120])
+    r = h.search_library(db, "interrupt mode")
+    check("lib:retro-spec-hit", "Z80" in r or "z80" in r, r[:120])
+    r = h.search_library(db, "small function")
+    check("lib:epub-read-natively", "small" in r.lower(), r[:120])
+    r = h.search_library(db, "quicksort pivot")
+    check("lib:code-example-hit", "pivot" in r, r[:120])
+    r = h.search_library(db, "absolutely nothing matches this")
+    check("lib:no-hit-honest", "No library passages matched" in r, r[:120])
+
+    # tool wiring: search via tool_execute needs a real index
+    r = h.tool_execute(ws=corpus, cfg=dict(cfg, library_db=db),
+                       name="search_library",
+                       args={"query": "lru_cache"})
+    check("lib:tool-search", "python-cookbook" in r, r[:120])
+    r = h.tool_execute(ws=corpus, cfg=dict(cfg, library_db="/no/such/db"),
+                       name="search_library",
+                       args={"query": "lru_cache"})
+    check("lib:tool-no-index-named-error",
+          r.startswith("ERROR") and "library index" in r, r)
+    check("lib:no-index-when-absent",
+          not h.index_ok(os.path.join(corpus, "missing.db")))
+
+    # agent run with an index must be offered search_library and see
+    # the LIBRARY clause; without one, neither.
+    cfg_lib = dict(cfg, agent_mode=True, library_db=db,
+                   runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+                   agent_max_tool_calls=4, round_cap=2)
+    msgs = h.build_messages(cfg_lib, "b", "", 1, [])
+    check("lib:clause-in-prompt", "search_library" in msgs[0]["content"])
+    offered = []
+    seq = [
+        {"content": "", "usage": {"prompt_tokens": 5,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t1", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "program.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        {"content": "final", "usage": {"prompt_tokens": 5,
+                                       "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+    _logs, joined = _scripted_run(cfg_lib, seq, capture_tools=offered)
+    check("lib:tool-offered-with-index",
+          offered and all("search_library" in json.dumps(t)
+                          for t in offered if t), str(offered)[:200])
+    check("lib:run-clean-with-library",
+          "RUN CLEAN at round 1" in joined, joined[-300:])
+
+    cfg_nolib = dict(cfg_lib, library_db="/no/such/db")
+    msgs = h.build_messages(cfg_nolib, "b", "", 1, [])
+    check("lib:clause-absent-without-index",
+          "search_library" not in msgs[0]["content"])
+
+
+
+def test_v041_fixes(cfg):
+    """v0.4.1 fixes from the 2026-12-03 review: natural-punctuation
+    library queries, non-dict JSON config fallback, and fetch_url
+    redirects re-checked against the allowlist at every hop."""
+    import http.server
+    import socketserver
+    import threading
+
+    print("v0.4.1 fixes")
+
+    # --- fix 1: search_library takes natural punctuation --------------
+    corpus = tempfile.mkdtemp(prefix="lcfix-")
+    db = os.path.join(corpus, "fix-index.db")
+    with open(os.path.join(corpus, "sorting.txt"), "w") as f:
+        f.write("quicksort partitions items around a pivot.\n")
+    h.build_index(corpus, db)
+    for q in ["what's a quicksort?", "sort, search", "sort/search",
+              "user@example.com", "C:\\temp", "a ( b )", "NOT"]:
+        r = h.search_library(db, q, 2)
+        check(f"lib:punctuation-no-syntax-error {q[:12]!r}",
+              not r.startswith("ERROR: search failed"), r[:120])
+    r = h.search_library(db, "what's a quicksort?", 2)
+    check("lib:punctuation-query-hits", "quicksort" in r.lower(), r[:120])
+    r = h.search_library(db, "   ", 2)
+    check("lib:whitespace-query-named-error", r.startswith("ERROR:"), r)
+
+    # --- fix 2: non-dict JSON config falls back, not crashes ----------
+    d = tempfile.mkdtemp(prefix="lccfg-")
+    primary = os.path.join(d, "primary.json")
+    legacy = os.path.join(d, "legacy.json")
+    with open(primary, "w") as f:
+        f.write("[1, 2, 3]")
+    with open(legacy, "w") as f:
+        f.write('{"model": "legacy-model"}')
+    orig_expand = os.path.expanduser
+
+    # APP_NAME is "LocalCoder": ~/.LocalCoder.json is the primary path
+    def fake_expand(path):
+        if path == "~/.LocalCoder.json":
+            return primary
+        if path == "~/.vibe-code-harness.json":
+            return legacy
+        return orig_expand(path)
+
+    os.path.expanduser = fake_expand
+    try:
+        got = h.config.load_config()
+        check("cfg:non-dict-falls-back-to-legacy",
+              got["model"] == "legacy-model", got["model"])
+    finally:
+        os.path.expanduser = orig_expand
+    with open(legacy, "w") as f:
+        f.write('"just a string"')
+    os.path.expanduser = fake_expand
+    try:
+        got = h.config.load_config()
+        check("cfg:all-corrupt-keeps-defaults",
+              got["model"] == h.config.DEFAULT_CONFIG["model"],
+              got["model"])
+    finally:
+        os.path.expanduser = orig_expand
+
+    # --- fix 3: fetch_url redirects re-checked per hop -----------------
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/stay":
+                self.send_response(302)
+                self.send_header("Location",
+                                 f"http://127.0.0.1:{srv_port}/x")
+                self.end_headers()
+            elif self.path == "/leave":
+                self.send_response(302)
+                self.send_header("Location",
+                                 f"http://localhost:{srv_port}/x")
+                self.end_headers()
+            else:
+                body = b"final content"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+    srv_port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        r = h.tool_execute(
+            ws=corpus, cfg=dict(cfg, network_mode="fetch",
+                                fetch_allowlist="127.0.0.1"),
+            name="fetch_url", args={"url": f"http://127.0.0.1:{srv_port}/x"})
+        check("net:fetch-live-direct", "HTTP 200" in r and "final content" in r,
+              r[:120])
+        r = h.tool_execute(
+            ws=corpus, cfg=dict(cfg, network_mode="fetch",
+                                fetch_allowlist="127.0.0.1"),
+            name="fetch_url", args={"url": f"http://127.0.0.1:{srv_port}/stay"})
+        check("net:redirect-inside-allowlist-followed",
+              "HTTP 200" in r and "final content" in r, r[:120])
+        r = h.tool_execute(
+            ws=corpus, cfg=dict(cfg, network_mode="fetch",
+                                fetch_allowlist="127.0.0.1"),
+            name="fetch_url", args={"url": f"http://127.0.0.1:{srv_port}/leave"})
+        check("net:redirect-outside-allowlist-refused",
+              "REDIRECT REFUSED" in r, r[:160])
+        r = h.tool_execute(
+            ws=corpus, cfg=dict(cfg, network_mode="fetch",
+                                fetch_allowlist=""),
+            name="fetch_url", args={"url": f"http://127.0.0.1:{srv_port}/leave"})
+        check("net:redirect-blank-allowlist-allows",
+              "HTTP 200" in r and "final content" in r, r[:120])
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+
+
+def test_v042_fixes(cfg):
+    """v0.4.2 fixes 4-8 from the 2026-12-03 review: read_file negative
+    offset/limit, run_command negative timeout, negative doc budgets,
+    no false self-test timeout when a background child holds the pipe,
+    and extraction of any-case / same-line / 3+-backtick fences."""
+    import subprocess
+
+    print("v0.4.2 fixes")
+    ws = tempfile.mkdtemp(prefix="lc42-")
+
+    # --- fix 4: read_file negative offset/limit, honest empty window --
+    big = os.path.join(ws, "big.txt")
+    with open(big, "w") as f:
+        f.write("\n".join(f"line{i}" for i in range(100)))
+    r = h.tool_execute(ws=ws, cfg=cfg, name="read_file",
+                       args={"path": "big.txt", "offset": -5})
+    check("fix4:neg-offset-clamped",
+          r.splitlines()[0].endswith("line0")
+          and not any(l.lstrip().startswith("-")
+                      for l in r.splitlines()), r[:80])
+    r = h.tool_execute(ws=ws, cfg=cfg, name="read_file",
+                       args={"path": "big.txt", "limit": -1})
+    check("fix4:neg-limit-honest", "limit 0" in r, r[:80])
+    r = h.tool_execute(ws=ws, cfg=cfg, name="read_file",
+                       args={"path": "big.txt", "offset": 500})
+    check("fix4:past-end-named", "beyond the end" in r, r[:80])
+    r = h.tool_execute(ws=ws, cfg=cfg, name="read_file",
+                       args={"path": "big.txt", "offset": 98, "limit": 10})
+    check("fix4:tail-window-reads", "99: line98" in r, r[:80])
+
+    # --- fix 5: run_command negative timeout clamped to >= 1s ---------
+    r = h.tool_execute(ws=ws, cfg=dict(cfg, agent_tool_timeout_s=5),
+                       name="run_command",
+                       args={"command": "echo hi", "timeout_s": -5})
+    check("fix5:neg-timeout-runs", "exit=0" in r and "hi" in r, r[:80])
+
+    # --- fix 6: read_document negative budget is 0, not keep-minus-N --
+    doc = os.path.join(ws, "big2.txt")
+    with open(doc, "w") as f:
+        f.write("z" * 500)
+    text, err = h.read_document(doc, -10)
+    check("fix6:neg-budget-is-zero",
+          err is None and text.count("z") == 0, text[:60])
+
+    # --- fix 7: a finished program with an orphan holding the pipe is
+    #     NOT a timeout; a real hang still is ---------------------------
+    orphan = os.path.join(ws, "orphan.py")
+    with open(orphan, "w") as f:
+        f.write("import subprocess\n"
+                "print('PASS one')\n"
+                "print('PASS=1 | FAIL=0')\n"
+                "subprocess.Popen(['sleep', '3'])\n")
+    verdict, _fb = h.channel_selftest(
+        orphan, dict(cfg, self_test_timeout_s=10))
+    check("fix7:orphan-pipe-not-timeout", verdict == "clean", verdict)
+    hang = os.path.join(ws, "hang.py")
+    with open(hang, "w") as f:
+        f.write("while True: pass\n")
+    verdict, _fb = h.channel_selftest(
+        hang, dict(cfg, self_test_timeout_s=3))
+    check("fix7:real-hang-still-timeout", verdict == "timeout", verdict)
+
+    # --- fix 8: fence variants all extract ----------------------------
+    cases = [
+        ("```PYTHON\nprint(5)\n```", "print(5)\n"),
+        ("```python print(4)\n```", "print(4)\n"),
+        ("```python x = 1\ny = 2\n```", "x = 1\ny = 2\n"),
+        ("````python\nx\n````", "x\n"),
+        ("```python\r\nprint(6)\r\n```", "print(6)\n"),
+    ]
+    for src, want in cases:
+        got = h.extract_code_block(src)
+        check(f"fix8:extracts {src.splitlines()[0][:16]!r}", got == want,
+              f"got {got!r}")
+    check("fix8:no-fence-still-none",
+          h.extract_code_block("no fences") is None)
+
+
+
+
+def test_cycle12(cfg):
+    """Second-review fixes: malformed agent tool calls fed back as named
+    ERRORs (not run-killing HARNESS ERRORs), run refusal on bad
+    round_cap/network_mode, run-dir collision-proofing, named list_files
+    clipping, schema-verified index_ok, and db-open failures returned
+    as skips."""
+    import sqlite3
+
+    print("review cycle 1-2 fixes")
+
+    # --- malformed tool calls: named ERRORs, run survives -------------
+    for tag, tc in [
+        ("dict-args", {"id": "t1", "type": "function",
+                       "function": {"name": "list_files",
+                                    "arguments": {"path": "x"}}}),
+        ("missing-name", {"id": "t2", "type": "function",
+                          "function": {"arguments": "{}"}}),
+        ("missing-id", {"type": "function",
+                        "function": {"name": "list_files",
+                                     "arguments": "{}"}}),
+        ("list-args", {"id": "t4", "type": "function",
+                       "function": {"name": "list_files",
+                                    "arguments": "[1, 2]"}}),
+    ]:
+        c = dict(cfg, agent_mode=True,
+                 runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+                 agent_max_tool_calls=4, round_cap=2)
+        seq = [
+            {"content": "", "usage": {"prompt_tokens": 5,
+                                      "completion_tokens": 5},
+             "tool_calls": [tc]},
+            {"content": "final", "usage": {"prompt_tokens": 5,
+                                           "completion_tokens": 2},
+             "tool_calls": []},
+        ]
+        _logs, joined = _scripted_run(c, seq)
+        check(f"cyc:malformed-{tag}-run-survives",
+              "HARNESS ERROR" not in joined and
+              "EXTRACTION FAIL" in joined, joined[-200:])
+
+    # --- run refusal on bad config values ------------------------------
+    c = dict(cfg, agent_mode=True,
+             runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+             agent_max_tool_calls=4, round_cap=0)
+    _logs, joined = _scripted_run(c, [])
+    check("cyc:round-cap-0-refused-loudly",
+          "run refused" in joined and "round_cap" in joined, joined[:200])
+    c = dict(cfg, agent_mode=True,
+             runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+             network_mode="wide-open", agent_max_tool_calls=4)
+    _logs, joined = _scripted_run(c, [])
+    check("cyc:bad-network-mode-refused",
+          "run refused" in joined and "network_mode" in joined,
+          joined[:200])
+
+    # --- same-second runs get distinct run directories ----------------
+    ra = tempfile.mkdtemp(prefix="lcruns-")
+    c = dict(cfg, agent_mode=True, runs_dir=ra,
+             agent_max_tool_calls=4, round_cap=2)
+    seq = [{"content": "final", "usage": {"prompt_tokens": 5,
+                                         "completion_tokens": 2},
+            "tool_calls": []}]
+    dirs = []
+    for _ in range(2):
+        logs, _j = _scripted_run(dict(c, runs_dir=ra), list(seq))
+        dirs += [l.split("run directory: ")[-1]
+                 for l in logs if "run directory:" in l]
+    check("cyc:run-dirs-never-collide", len(set(dirs)) == len(dirs),
+          str(dirs))
+
+    # --- list_files clipping is named ----------------------------------
+    ws = tempfile.mkdtemp(prefix="lcws-")
+    for i in range(450):
+        with open(os.path.join(ws, f"f{i:03d}.txt"), "w") as f:
+            f.write("x")
+    r = h.tool_execute(ws=ws, cfg=cfg, name="list_files", args={})
+    check("cyc:list-files-clip-named", "listing clipped" in r, r[-100:])
+
+    # --- index_ok verifies the FTS schema -----------------------------
+    d = tempfile.mkdtemp(prefix="lcidx-")
+    fake = os.path.join(d, "fake.db")
+    db = sqlite3.connect(fake)
+    db.execute("CREATE TABLE chunks (foo, bar)")
+    db.commit()
+    db.close()
+    check("cyc:index-ok-rejects-non-fts-db", not h.index_ok(fake))
+
+    # --- build_index db-open failure is a skip, not an exception ------
+    corpus = os.path.join(d, "corpus")
+    os.makedirs(corpus)
+    with open(os.path.join(corpus, "a.txt"), "w") as f:
+        f.write("hello world " * 50)
+    try:
+        books, chunks, skipped = h.build_index(corpus, d)  # db path = dir
+        check("cyc:build-index-db-dir-is-skip",
+              books == 0 and skipped and "cannot open" in skipped[0],
+              f"{books} {skipped}")
+    except Exception as exc:
+        check("cyc:build-index-db-dir-is-skip", False, repr(exc))
+
+
+
+
+def test_cycle3(cfg):
+    """Review cycle 3: a nonzero exit code after verdict lines is a
+    fail, never a silent clean (the program's exit status is a verdict
+    too — RUN CLEAN is a certificate)."""
+    print("review cycle 3 fix")
+    d = tempfile.mkdtemp(prefix="lc3-")
+
+    def run_src(name, src, c=None):
+        p = os.path.join(d, name + ".py")
+        with open(p, "w") as f:
+            f.write(src)
+        return h.channel_selftest(p, c or cfg)
+
+    verdict, _fb = run_src("exit1_clean",
+                           "print('PASS a')\n"
+                           "print('PASS=1 | FAIL=0')\n"
+                           "import sys; sys.exit(1)\n")
+    check("cyc3:exit1-after-clean-is-fail", verdict == "fail", verdict)
+    verdict, _fb = run_src("sysexit3_clean",
+                           "print('PASS a')\n"
+                           "print('PASS=1 | FAIL=0')\n"
+                           "raise SystemExit(3)\n")
+    check("cyc3:sysexit3-after-clean-is-fail", verdict == "fail", verdict)
+    verdict, _fb = run_src("exit0_clean",
+                           "print('PASS a')\n"
+                           "print('PASS=1 | FAIL=0')\n")
+    check("cyc3:exit0-still-clean", verdict == "clean", verdict)
+    verdict, _fb = run_src("exit1_with_fail",
+                           "print('FAIL a: x')\n"
+                           "print('PASS=0 | FAIL=1')\n"
+                           "import sys; sys.exit(1)\n")
+    check("cyc3:exit1-with-fails-is-fail", verdict == "fail", verdict)
+
+
+
+
+def test_round3(cfg):
+    """Third-review fixes: denylist quoting-evasion scan and the new
+    network-capable entries (git push / npx / yarn / apt install)."""
+    print("third review fixes")
+    ws = tempfile.mkdtemp(prefix="lc3r-")
+    off = dict(cfg, network_mode="offline")
+
+    evasions = ["cu''rl http://x", "cu$'rl' http://x", 'cu"rl" http://x']
+    for cmd in evasions:
+        r = h.tool_execute(ws=ws, cfg=off, name="run_command",
+                           args={"command": cmd})
+        check(f"r3:quote-evasion-blocked {cmd[:10]!r}",
+              r.startswith("ERROR") and "blocked" in r, r[:80])
+    for cmd in ["git push", "npx make-app", "yarn add left-pad",
+                "apt install nc"]:
+        r = h.tool_execute(ws=ws, cfg=off, name="run_command",
+                           args={"command": cmd})
+        check(f"r3:net-capable-blocked {cmd.split()[0]}",
+              r.startswith("ERROR") and "blocked" in r, r[:80])
+    # honest commands still run in offline mode
+    for cmd in ["echo hi", "ls", "printf '%s' ok"]:
+        r = h.tool_execute(ws=ws, cfg=off, name="run_command",
+                           args={"command": cmd})
+        check(f"r3:offline-still-runs {cmd.split()[0]}",
+              not r.startswith("ERROR"), r[:60])
+
+
+def test_cycle4(cfg):
+    """Fourth-review fixes (2026-12-04)."""
+    print("fourth review fixes")
+
+    # -- cycle 1: post-budget refusal spam aborts with a named error ---
+    seq = {"n": 0}
+
+    def spam_chat(cfg, messages, timeout_s, tools=None):
+        seq["n"] += 1
+        return ("t", {"prompt_tokens": 1, "completion_tokens": 1},
+                [{"id": f"c{seq['n']}",
+                  "function": {"name": "list_files",
+                               "arguments": "{}"}}])
+
+    logs = []
+    rcfg = dict(cfg, agent_mode=True, agent_phase_timeout_s=20,
+                agent_max_tool_calls=2, chat_timeout_s=300,
+                ctx_warning_tokens=99999, network_mode="offline",
+                library_db="")
+    with tempfile.TemporaryDirectory(prefix="lc4a-") as rd:
+        runner = h.HarnessRun(rcfg, "brief", "", logs.append,
+                              lambda: None)
+        runner.run_dir = rd
+        runner.ws_dir = rd
+        old_chat = h.transport.chat
+        h.transport.chat = spam_chat
+        try:
+            out = runner._agent_phase(
+                rcfg, [{"role": "user", "content": "brief"}])
+        finally:
+            h.transport.chat = old_chat
+        check("c4:spam-aborts-phase", out is None
+              and any("ABORTED" in l for l in logs),
+              logs[-1][:80] if logs else "(no logs)")
+        check("c4:spam-bounded-calls", seq["n"] <= 6,
+              f"{seq['n']} chat calls for budget 2 + 3 refusals")
+
+    # a tool call missing its id after budget exhaustion must not crash
+    def noid_chat(cfg, messages, timeout_s, tools=None):
+        return ("t", {"prompt_tokens": 1, "completion_tokens": 1},
+                [{"function": {"name": "list_files",
+                               "arguments": "{}"}}])
+
+    logs = []
+    with tempfile.TemporaryDirectory(prefix="lc4b-") as rd:
+        runner = h.HarnessRun(rcfg, "brief", "", logs.append,
+                              lambda: None)
+        runner.run_dir = rd
+        runner.ws_dir = rd
+        h.transport.chat = noid_chat
+        try:
+            out = runner._agent_phase(
+                rcfg, [{"role": "user", "content": "brief"}])
+        finally:
+            h.transport.chat = old_chat
+        check("c4:noid-postbudget-no-crash", out is None
+              and not any("HARNESS ERROR" in l for l in logs),
+              logs[-1][:80] if logs else "(no logs)")
+
+    # -- cycle 1: empty code block is no code, not a whitespace artifact
+    from localcoder.prompts import extract_code_block, build_messages
+    check("c4:empty-block-none",
+          extract_code_block("```python\n```") is None)
+    check("c4:blank-block-none",
+          extract_code_block("```python\n   \n\t\n```") is None)
+    check("c4:real-block-still-extracts",
+          extract_code_block("```python\nprint(1)\n```")
+          == "print(1)\n")
+
+    # -- cycle 1: no dangling PREVIOUS ERRORS header on empty errors
+    pcfg = dict(cfg, agent_mode=False, network_mode="offline")
+    m = build_messages(pcfg, "b", "", 2, [])
+    check("c4:empty-errors-named",
+          "(none recorded)" in m[1]["content"]
+          and "PREVIOUS ERRORS" in m[1]["content"], m[1]["content"][-50:])
+
+    # -- cycle 2: gui.py import coverage (no tkinter in the test
+    #    sandbox; a missing import is a NameError tkinter swallows, so
+    #    Run/Check/Index silently no-op on the real desktop)
+    import ast
+    import re as _re
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "..", "localcoder", "gui.py"),
+              encoding="utf-8") as f:
+        src = f.read()
+    tree = ast.parse(src)
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            imported |= {a.asname or a.name for a in node.names}
+        elif isinstance(node, ast.Import):
+            imported |= {(a.asname or a.name).split(".")[0]
+                         for a in node.names}
+    called = set(_re.findall(r"\b([a-z_][a-z0-9_]*)\s*\(", src))
+    local_defs = {n.name for n in tree.body
+                  if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+    builtins_names = set(dir(__builtins__)) | {"print"}
+    known = (imported | local_defs | builtins_names
+             | {"get", "strip", "join", "sum", "len", "int", "float",
+                "str", "bool", "sorted", "startswith", "basename",
+                "split", "replace", "endswith", "grid", "config",
+                "insert", "see", "after", "set", "mainloop"})
+    unresolved = sorted(c for c in called
+                        if c not in known
+                        and not c.startswith("_"))
+    # only module-level names matter: filter to the ones we know the
+    # sibling modules export
+    sibling_exports = {"save_config", "load_config", "build_index",
+                       "index_ok", "read_document", "check_identity",
+                       "HarnessRun", "APP_NAME", "APP_VERSION"}
+    missing = sorted(c for c in unresolved if c in sibling_exports)
+    check("c4:gui-import-coverage", not missing,
+          f"gui.py calls but never imports: {missing}")
+
+    # -- cycle 2: build_index still counts chunks correctly after the
+    #    de-duplication (one chunk_text pass per book)
+    with tempfile.TemporaryDirectory(prefix="lc4c-") as cd:
+        with open(os.path.join(cd, "book.txt"), "w") as f:
+            f.write("alpha beta gamma\n" * 300)  # ~4200 chars
+        with tempfile.TemporaryDirectory(prefix="lc4d-") as dd:
+            dbp = os.path.join(dd, "lib.db")
+            books, chunks, skipped = h.build_index(cd, dbp)
+            check("c4:index-counts", books == 1 and chunks > 0
+                  and not skipped, f"{books}/{chunks}/{skipped}")
+            got = h.search_library(dbp, "alpha beta", 2)
+            check("c4:search-after-rebuild",
+                  "passage(s) matched" in got, got[:60])
+
+    # -- cycle 3: malformed tool_calls containers must be named, not
+    #    crash the run (string, dict, list-of-strings through budget
+    #    exhaustion into the refusal branch)
+    def hostile_chat(kind):
+        def chat(cfg, messages, timeout_s, tools=None):
+            if kind == "str":
+                return ("x", {}, "list_files")
+            if kind == "dict":
+                return ("x", {}, {"id": 1})
+            return ("x", {}, ["a", "b"])  # str items, spams past budget
+        return chat
+
+    for kind in ("str", "dict", "items"):
+        logs = []
+        with tempfile.TemporaryDirectory(prefix=f"lc4e-{kind}-") as rd:
+            runner = h.HarnessRun(rcfg, "brief", "", logs.append,
+                                  lambda: None)
+            runner.run_dir = rd
+            runner.ws_dir = rd
+            h.transport.chat = hostile_chat(kind)
+            try:
+                out = runner._agent_phase(
+                    rcfg, [{"role": "user", "content": "brief"}])
+            finally:
+                h.transport.chat = old_chat
+            check(f"c4:hostile-toolcalls-{kind}",
+                  not any("HARNESS ERROR" in l for l in logs),
+                  (logs[-1][:80] if logs else "(no logs)"))
+
+    # -- cycle 7: STOP during generation must not still reach RUN CLEAN
+    def stop_chat(cfg, messages, timeout_s, tools=None):
+        stopref["r"].stop()
+        return ("```python\nprint('PASS t1')\n"
+                "print('PASS=1 | FAIL=0')\n```",
+                {"prompt_tokens": 1, "completion_tokens": 1}, [])
+
+    logs = []
+    stopref = {}
+    with tempfile.TemporaryDirectory(prefix="lc4f-") as rd:
+        scfg = dict(rcfg, agent_mode=False, round_cap=5,
+                    runs_dir=rd, python_bin=cfg["python_bin"],
+                    self_test_timeout_s=10, chat_timeout_s=30,
+                    lint_timeout_s=20)
+        h.transport.chat = stop_chat
+        old_ident = h.transport.check_identity
+        h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+        try:
+            r = h.HarnessRun(scfg, "brief", "", logs.append, lambda: None)
+            stopref["r"] = r
+            r.run()
+        finally:
+            h.transport.chat = old_chat
+            h.transport.check_identity = old_ident
+        check("c4:stop-honored-before-verify",
+              not any("RUN CLEAN" in l for l in logs)
+              and any("STOP requested" in l for l in logs),
+              logs[-1][:80] if logs else "(no logs)")
+
+
+def test_cycle5(cfg):
+    """Fifth-review fixes (2026-12-05)."""
+    print("fifth review fixes")
+
+    # -- cycle 1: hostile usage normalized at the transport boundary --
+    import localcoder.transport as T
+    for usage in ([1, 2], "lots", None, 5,
+                  {"prompt_tokens": "12", "completion_tokens": None},
+                  {"prompt_tokens": True}, {"prompt_tokens": 1.9}):
+        old = T.http_json
+        T.http_json = (lambda m, u, p, k, t, _u=usage:
+                       {"choices": [{"message": {"content": "hi"}}],
+                        "usage": _u})
+        try:
+            c, u, tc = T.chat({"endpoint": "x", "model": "m",
+                               "temperature": 0.2, "max_tokens": 5},
+                              [], 5)
+        except Exception as exc:
+            # a mutation that makes chat raise must be a named FAIL,
+            # not a battery crash (2026-12-06 mutation-testing lesson)
+            check(f"c5:usage-normalized {type(usage).__name__}",
+                  False, f"chat raised {exc!r}")
+            continue
+        finally:
+            T.http_json = old
+        check(f"c5:usage-normalized {type(usage).__name__}",
+              isinstance(u, dict)
+              and isinstance(u.get("prompt_tokens", 0), int)
+              and isinstance(u.get("completion_tokens", 0), int),
+              repr(u)[:60])
+
+    # -- cycle 1: stale program.py is named, not silently re-verified --
+    import json as _json
+    BAD = "print('no selftest guard')\nraise SystemExit(0)"
+    state = {"n": 0}
+
+    def stale_chat(cfg, messages, timeout_s, tools=None):
+        state["n"] += 1
+        if state["n"] == 1:
+            return ("", {"prompt_tokens": 1, "completion_tokens": 1},
+                    [{"id": "w", "function": {
+                        "name": "write_file",
+                        "arguments": _json.dumps(
+                            {"path": "program.py", "content": BAD})}}])
+        return ("I fixed it, re-verify.",
+                {"prompt_tokens": 1, "completion_tokens": 1}, [])
+
+    logs = []
+    old_chat = h.transport.chat
+    old_ident = h.transport.check_identity
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+    h.transport.chat = stale_chat
+    with tempfile.TemporaryDirectory(prefix="lc5a-") as rd:
+        scfg = dict(cfg, agent_mode=True, agent_max_tool_calls=6,
+                    round_cap=3, runs_dir=rd, chat_timeout_s=30,
+                    ctx_warning_tokens=99999, agent_phase_timeout_s=30)
+        try:
+            h.HarnessRun(scfg, "brief", "", logs.append,
+                         lambda: None).run()
+        finally:
+            h.transport.chat = old_chat
+            h.transport.check_identity = old_ident
+        check("c5:stale-artifact-named",
+              any("byte-identical" in l for l in logs),
+              (logs[-1][:80] if logs else "(no logs)"))
+
+    # -- cycle 4: WAL index + search while rebuilding --
+    with tempfile.TemporaryDirectory(prefix="lc5b-") as cd:
+        with open(os.path.join(cd, "book.txt"), "w") as f:
+            f.write("alpha beta\n" * 200)
+        with tempfile.TemporaryDirectory(prefix="lc5c-") as dd:
+            dbp = os.path.join(dd, "lib.db")
+            books, chunks, skipped = h.build_index(cd, dbp)
+            check("c5:wal-build", books == 1 and chunks > 0,
+                  f"{books}/{chunks}/{skipped}")
+            mode = None
+            try:
+                import sqlite3
+                mode = sqlite3.connect(dbp).execute(
+                    "PRAGMA journal_mode").fetchone()[0]
+            except Exception:
+                pass
+            check("c5:wal-mode", mode == "wal", repr(mode))
+            got = h.search_library(dbp, "alpha", 2)
+            check("c5:wal-search-works", "passage" in got, got[:50])
+
+    # -- cycle 6: bounded output with tail preserved --
+    code, out, to = h._run(
+        ["bash", "-c",
+         "yes | head -c 3000000"], 10)
+    check("c5:output-capped",
+          "clipped" in out and len(out) < 2_100_000,
+          f"len={len(out)}")
+    with tempfile.NamedTemporaryFile(
+            "w", suffix=".py", delete=False) as f:
+        f.write("import sys\n"
+                "for _ in range(60000): sys.stdout.write('x'*30 + chr(10))\n"
+                "print('PASS t1')\nprint('PASS=1 | FAIL=0')")
+        big = f.name
+    v, fb = h.channel_selftest(big, dict(
+        cfg, self_test_timeout_s=25))
+    os.unlink(big)
+    check("c5:tail-verdict-survives", v == "clean", f"{v} {fb[0][:50]}")
+
+    # -- cycle 7: non-serializable config save is False, not a crash --
+    from localcoder.config import save_config
+    saved = save_config({"endpoint": "x", "weird": {1, 2}})
+    check("c5:save-nonserializable-false", saved is False, repr(saved))
+
+    # -- cycle 2 (sixth review): a hung file tool aborts the phase
+    #    with a named error instead of hanging the run forever --
+    mk = {"i": 0}
+
+    def fifo_chat(cfg, messages, timeout_s, tools=None):
+        mk["i"] += 1
+        if mk["i"] == 1:
+            return ("", {"prompt_tokens": 1, "completion_tokens": 1},
+                    [{"id": "m", "function": {
+                        "name": "run_command",
+                        "arguments": '{"command": "mkfifo pipe"}'}}])
+        if mk["i"] == 2:
+            return ("", {"prompt_tokens": 1, "completion_tokens": 1},
+                    [{"id": "r", "function": {
+                        "name": "read_file",
+                        "arguments": '{"path": "pipe"}'}}])
+        return ("done", {"prompt_tokens": 1, "completion_tokens": 1}, [])
+
+    logs = []
+    h.transport.chat = fifo_chat
+    old_ident = h.transport.check_identity
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+    with tempfile.TemporaryDirectory(prefix="lc6a-") as rd:
+        fcfg = dict(cfg, agent_mode=True, agent_max_tool_calls=4,
+                    round_cap=1, runs_dir=rd, chat_timeout_s=30,
+                    ctx_warning_tokens=99999, agent_phase_timeout_s=600,
+                    agent_tool_hang_cap_s=3)
+        try:
+            h.HarnessRun(fcfg, "brief", "", logs.append,
+                         lambda: None).run()
+        finally:
+            h.transport.chat = old_chat
+            h.transport.check_identity = old_ident
+        check("c6:hung-tool-aborts-phase",
+              any("still hung" in l for l in logs)
+              and not any("HARNESS ERROR" in l for l in logs),
+              (logs[-1][:80] if logs else "(no logs)"))
+        # a normal tool call under the same wrapper still returns
+        mk["i"] = 100
+
+        def plain_chat(cfg, messages, timeout_s, tools=None):
+            return ("", {"prompt_tokens": 1, "completion_tokens": 1},
+                    [{"id": "w", "function": {
+                        "name": "write_file",
+                        "arguments": '{"path": "x.txt", '
+                                     '"content": "ok"}'}}])
+        logs2 = []
+        h.transport.chat = plain_chat
+        h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+
+        def final_chat(cfg, messages, timeout_s, tools=None):
+            return ("```python\nprint('PASS t1')\n"
+                    "print('PASS=1 | FAIL=0')\n```",
+                    {"prompt_tokens": 1, "completion_tokens": 1}, [])
+        try:
+            run2 = h.HarnessRun(dict(fcfg), "brief", "", logs2.append,
+                                lambda: None)
+            h.transport.chat = plain_chat
+            run2.run()
+            check("c6:tool-wrapper-transparent",
+                  any("tool: write_file" in l for l in logs2)
+                  and not any("HARNESS ERROR" in l for l in logs2)
+                  and not any("still hung" in l for l in logs2),
+                  (logs2[-1][:80] if logs2 else "(no logs)"))
+        finally:
+            h.transport.chat = old_chat
+            h.transport.check_identity = old_ident
+
+    # -- cycle 6 (sixth review): rebuilding the index never exposes a
+    #    missing-table window to concurrent searchers --
+    import threading as _th
+    with tempfile.TemporaryDirectory(prefix="lc6b-") as cd:
+        for i in range(6):
+            with open(os.path.join(cd, f"b{i}.txt"), "w") as f:
+                f.write("needle word " * 2000)
+        with tempfile.TemporaryDirectory(prefix="lc6c-") as dd:
+            dbp = os.path.join(dd, "lib.db")
+            h.build_index(cd, dbp)
+            errs = {"n": 0}
+            stopflag = {"v": False}
+
+            def _sr():
+                while not stopflag["v"]:
+                    r = h.search_library(dbp, "needle", 2)
+                    if r.startswith("ERROR"):
+                        errs["n"] += 1
+            ths = [_th.Thread(target=_sr, daemon=True) for _ in range(3)]
+            for t in ths:
+                t.start()
+            h.build_index(cd, dbp)  # rebuild under load
+            stopflag["v"] = True
+            for t in ths:
+                t.join(2)
+            check("c6:rebuild-transparent", errs["n"] == 0,
+                  f"{errs['n']} search errors mid-rebuild")
+            check("c6:index-usable-after-rebuild",
+                  "passage" in h.search_library(dbp, "needle", 1),
+                  "(no passages)")
+
+
+def _fake_server_bin(path, mode, port):
+    """Write an executable fake llama-server used by the server tests.
+
+    modes: healthy (serves /v1/models), die (exits with stderr),
+    mute (runs forever, never healthy). argv is echoed to <path>.argv
+    """
+    script = f"""#!/usr/bin/env python3
+import sys, time
+open({path!r} + ".argv", "w").write(repr(sys.argv))
+mode = {mode!r}
+if mode == "die":
+    sys.stderr.write("llama.cpp error: model file is corrupt\\n")
+    sys.exit(2)
+if mode == "mute":
+    time.sleep(300)
+    sys.exit(0)
+# healthy: tiny OpenAI-compatible /v1/models server
+port = int(sys.argv[sys.argv.index("--port") + 1])
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b'{{"data": [{{"id": "ministral-3b"}}]}}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+srv = HTTPServer(("127.0.0.1", port), H)
+srv.serve_forever()
+"""
+    with open(path, "w") as f:
+        f.write(script)
+    os.chmod(path, 0o755)
+
+
+def test_server(cfg):
+    """Server lifecycle (v0.4.8): bounded start, named failures, CPU
+    flag, external-server respect, clean stop."""
+    print("server management")
+    from localcoder.server import start_server, stop_server
+    base_port = 18100
+
+    def scfg(port, mode_bin, **over):
+        c = dict(cfg)
+        c.update(server_binary=mode_bin, server_model_path=cfg["_gguf"],
+                 server_port=port, server_start_timeout_s=8,
+                 server_cpu_only=True, server_ctx=4096)
+        c.update(over)
+        return c
+
+    # a plausible gguf stand-in
+    with tempfile.TemporaryDirectory(prefix="lcsv-") as td:
+        gguf = os.path.join(td, "model.Q5_K_M.gguf")
+        with open(gguf, "wb") as f:
+            f.write(b"GGUF magic")
+        cfg["_gguf"] = gguf
+
+        # 1. healthy start, CPU flag present, then clean stop
+        port = base_port
+        binp = os.path.join(td, f"fake{port}")
+        _fake_server_bin(binp, "healthy", port)
+        logs = []
+        hnd = start_server(scfg(port, binp), logs.append)
+        check("srv:healthy-start", hnd is not None and hnd.alive(),
+              "; ".join(logs)[-100:])
+        argv = eval(open(binp + ".argv").read())  # written by the fake
+        check("srv:cpu-flag", "--n-gpu-layers" in argv
+              and argv[argv.index("--n-gpu-layers") + 1] == "0",
+              repr(argv)[:90])
+        check("srv:ctx-passed", "--ctx-size" in argv
+              and argv[argv.index("--ctx-size") + 1] == "4096",
+              repr(argv)[:90])
+        ok = stop_server(hnd, log_fn=logs.append)
+        check("srv:clean-stop", ok and not hnd.alive(),
+              f"ok={ok} alive={hnd.alive()}")
+
+        # 2. GPU allowed: no CPU flag
+        port = base_port + 1
+        binp = os.path.join(td, f"fake{port}")
+        _fake_server_bin(binp, "healthy", port)
+        hnd = start_server(scfg(port, binp, server_cpu_only=False),
+                           lambda m: None)
+        argv = eval(open(binp + ".argv").read())
+        check("srv:gpu-allowed-no-flag", "--n-gpu-layers" not in argv,
+              repr(argv)[:90])
+        stop_server(hnd)
+
+        # 3. dies during startup: named with its last words
+        binp = os.path.join(td, "dies")
+        _fake_server_bin(binp, "die", 0)
+        logs = []
+        hnd = start_server(scfg(base_port + 2, binp), logs.append)
+        check("srv:startup-death-named",
+              hnd is None and any("DIED DURING STARTUP" in l for l in logs)
+              and any("corrupt" in l for l in logs),
+              "; ".join(logs)[-120:])
+
+        # 4. never healthy: bounded wait, killed, named
+        binp = os.path.join(td, "mute")
+        _fake_server_bin(binp, "mute", 0)
+        logs = []
+        hnd = start_server(scfg(base_port + 3, binp,
+                                server_start_timeout_s=3), logs.append)
+        check("srv:health-timeout-kills",
+              hnd is None
+              and any("not healthy after 3s" in l for l in logs),
+              "; ".join(logs)[-120:])
+
+        # 5. named refusals: binary, model, port
+        logs = []
+        hnd = start_server(scfg(base_port + 4, os.path.join(td, "nope")),
+                           logs.append)
+        check("srv:missing-binary-named",
+              hnd is None and any("not found" in l for l in logs),
+              "; ".join(logs)[-80:])
+        logs = []
+        hnd = start_server(scfg(base_port + 5, binp,
+                               server_model_path="/no/such.gguf"),
+                          logs.append)
+        check("srv:missing-model-named",
+              hnd is None and any("does not exist" in l for l in logs),
+              "; ".join(logs)[-80:])
+        logs = []
+        hnd = start_server(scfg(base_port + 6, binp, server_port="eight"),
+                           logs.append)
+        check("srv:bad-port-named",
+              hnd is None and any("not a number" in l for l in logs),
+              "; ".join(logs)[-80:])
+
+        # 6. external server: detected, never managed, never killed
+        port = base_port + 7
+        binp = os.path.join(td, f"fake{port}")
+        _fake_server_bin(binp, "healthy", port)
+        ext = subprocess.Popen([binp, "--port", str(port)])
+        time.sleep(1.5)   # let it bind
+        logs = []
+        hnd = start_server(scfg(port, binp), logs.append)
+        check("srv:external-detected",
+              hnd is not None and hnd.external
+              and any("already answering" in l for l in logs),
+              "; ".join(logs)[-100:])
+        killed = stop_server(hnd, log_fn=logs.append)
+        still = ext.poll() is None
+        check("srv:external-untouched",
+              killed is False and still,
+              f"killed={killed} external-alive={still}")
+        ext.terminate()
+        ext.wait()
+
+        # 7. stopping a dead handle is a no-op True
+        check("srv:stop-dead-true", stop_server(None) is True)
+
+
+def test_v049_fixes(cfg):
+    """v0.4.9: the Model field is gone; the model name is auto-set
+    from the resident server via transport.list_models."""
+    print("v0.4.9 model auto-set")
+    from localcoder import transport as T
+
+    # 1. list_models returns resident names
+    old = T.http_json
+
+    def fake_get(m, u, p, k, t):
+        assert m == "GET" and u.endswith("/models"), (m, u)
+        return {"data": [{"id": "ministral-3b"}, {"id": "x"}]}
+    T.http_json = fake_get
+    try:
+        names, err = T.list_models(cfg)
+        check("v049:list-two-models",
+              err is None and names == ["ministral-3b", "x"],
+              f"names={names} err={err}")
+        ok, msg = T.check_identity(
+            {**cfg, "model": "ministral-3b"})
+        check("v049:identity-ok-shared-path", ok, msg)
+        ok, msg = T.check_identity({**cfg, "model": "wrong"})
+        check("v049:identity-refusal-names-autoset",
+              not ok and "auto-set" in msg, msg)
+    finally:
+        T.http_json = old
+
+    # 2. unreachable endpoint: named error, not a traceback
+    names, err = T.list_models(
+        {**cfg, "endpoint": "http://127.0.0.1:1/v1"}, timeout_s=2)
+    check("v049:list-unreachable-named",
+          names is None and err and "cannot reach" in err,
+          str(err))
+
+    # 3. garbage answers must not crash: non-dict resp, non-list data
+    for tag, resp in (("nondict", ["nope"]),
+                      ("nodata", {}),
+                      ("junkdata", {"data": "junk"})):
+        old = T.http_json
+        T.http_json = lambda m, u, p, k, t, _r=resp: _r
+        try:
+            # mutation confession (2026-12-06): an earlier version of
+            # this fixture let a crash escape as a battery traceback
+            # instead of a named FAIL — the garbage guard deserves a
+            # named verdict either way.
+            try:
+                names, err = T.list_models(cfg)
+            except Exception as exc:
+                names, err = None, f"CRASHED: {exc!r}"
+            check(f"v049:list-garbage-{tag}",
+                  err is None and names == [], f"{names} {err}")
+        finally:
+            T.http_json = old
+
+    # 4. empty model list: identity guard refuses loudly
+    old = T.http_json
+    T.http_json = lambda m, u, p, k, t: {"data": []}
+    try:
+        names, err = T.list_models(cfg)
+        ok, msg = T.check_identity({**cfg, "model": "ministral-3b"})
+        check("v049:identity-empty-list-refused",
+              names == [] and not ok and "resident models" in msg, msg)
+    finally:
+        T.http_json = old
+
+    # 5. GUI static audit: the Model entry is gone, the auto label is
+    # there, and the sync helper exists with named refusal branches
+    gsrc = open(os.path.join(ROOT, "localcoder", "gui.py")).read()
+    check("v049:gui-model-entry-gone",
+          "textvariable=self.var_model" not in
+          gsrc.replace('Label(bar, textvariable=self.var_model',
+                       "KEEP"),
+          "an editable Entry still binds var_model")
+    check("v049:gui-auto-label-present",
+          "Model (auto):" in gsrc, "auto label missing")
+    check("v049:gui-sync-helper-present",
+          "_sync_model_from_server" in gsrc
+          and "model auto-set REFUSED" in gsrc
+          and "model auto-set SKIPPED" in gsrc,
+          "sync helper or its named branches missing")
+    check("v049:gui-sync-call-sites",
+          gsrc.count("_sync_model_from_server(") >= 3,
+          "expected sync at def + check + start sites")
+
+    # 6. export coverage: list_models is part of the public API
+    check("v049:list-models-exported", hasattr(h, "list_models"),
+          "localcoder.list_models missing")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
