@@ -61,9 +61,14 @@ SELF_TEST_EXEMPLAR = (
     "Notes: if the brief says the program must PRINT, the print call "
     "returns None — never compare its return value to a string; "
     "capture stdout with contextlib.redirect_stdout as above. Test "
-    "names are ONE token (letters, digits, dots, hyphens, "
-    "underscores): 'basic_print', never 'Basic print'. The final "
-    "summary must be computed from real counters, never hardcoded."
+    "names may contain spaces and punctuation but must be non-empty, "
+    "at most 80 characters, and must not contain the word FAIL; "
+    "single-token names like 'basic_print' are still the safest. When "
+    "tests are data-driven, carry the name WITH the data — write "
+    "tests as ('basic_palindrome', 'racecar', True) tuples and "
+    "unpack 'for name, s, expected in tests:' — and pass the INPUT to "
+    "the function, never the name. The final summary must be computed "
+    "from real counters, never hardcoded."
 )
 
 

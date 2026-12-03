@@ -133,8 +133,14 @@ def channel_selftest(path, cfg):
     # FAIL word, or PASS lines padded with extra verdict prose, are fouls —
     # a failing test must print a line that begins with FAIL.
     rigged = [l for l in passes if re.search(r"\bFAIL\b", l)]
+    # v0.4.13: a test name may be any non-empty text up to 80 chars
+    # (spaces, punctuation, colons). The single-token rule denied six
+    # genuinely correct rounds of the 20261203-184419 palindrome run
+    # purely for spaced names — and the round-8 compliance attempt
+    # then broke the test harness itself. A name is still not prose:
+    # non-empty, bounded, and no FAIL verdict hidden inside it.
     malformed = [l for l in passes
-                 if not re.match(r"^PASS\s+(?!=)[\w.\-]+$", l)]
+                 if not re.match(r"^PASS\s+(?!=)\S[^\n]{0,79}$", l)]
     if rigged or malformed:
         lines = []
         if rigged:
@@ -144,14 +150,11 @@ def channel_selftest(path, cfg):
                          "burying it inside a PASS line is a foul:")
             lines.extend(rigged[:10])
         if malformed:
-            # v0.4.11: the old wording said "no further text" but never
-            # named the real rule — single-token names. Both live runs
-            # (20261203-*) burned rounds on 'PASS Basic print'.
-            lines.append("Verdict lines must be exactly 'PASS <name>' "
-                         "where <name> is ONE token — letters, digits, "
-                         "dots, hyphens or underscores only, no spaces "
-                         "('PASS basic_print', not 'PASS Basic print') — "
-                         "and nothing after the name. These lines are "
+            lines.append("Verdict lines must be 'PASS <name>' with a "
+                         "non-empty name of at most 80 characters — "
+                         "spaces and punctuation are fine, but no FAIL "
+                         "verdict may be hidden inside the name, and "
+                         "the name must not be empty. These lines are "
                          "malformed:")
             lines.extend(malformed[:10])
         return "fail", lines

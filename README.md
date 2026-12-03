@@ -80,7 +80,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 206-check regression battery: channel fixtures (clean, honest-fail,
+A 212-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -148,7 +148,7 @@ localcoder/
   library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
-tests/run_tests.py         206-check regression battery (headless)
+tests/run_tests.py         212-check regression battery (headless)
 ```
 
 The package `__init__` re-exports the headless API and deliberately does
@@ -158,7 +158,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.12 (context meter).
+its own project home. Version: v0.4.13 (relaxed verdict names).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -373,4 +373,27 @@ v0.4.12 (context meter + compression):
   scripted end-to-end runs (normal and agent), and were
   mutation-tested (compression call, normal-mode meter, agent
   peak meter — each removal produced a named FAIL).
+
+v0.4.13 (relaxed verdict names):
+- Test names in verdict lines may now be any non-empty text up to 80
+  characters — spaces, punctuation and colons allowed. What stayed:
+  no FAIL verdict hidden inside a PASS name (anti-rigging 1), the
+  summary must still match the observed verdict lines (anti-rigging
+  2), and the exit code must still agree with the printed verdict.
+- Motivation (run 20261203-184419, live Ministral, palindrome
+  brief): rounds 2-7 were genuinely correct programs — verified
+  independently — denied certification purely for spaced test names,
+  and the round-8 compliance attempt then broke the test harness
+  itself (testing the name instead of the input). The strict rule was
+  causing more damage than the prose-smuggling it policed.
+- The exemplar now also teaches the data-driven test pattern that
+  round 8 fumbled: tests as (name, input, expected) tuples, unpacked
+  'for name, s, expected in tests:', with the warning to pass the
+  INPUT to the function, never the name.
+- Battery: 212 checks. The v0413 fixtures prove the run's exact
+  shape now certifies, and the edge fouls (empty name, hidden FAIL,
+  over-80 name) still fail. Mutation-tested: single-token revert,
+  rigging-check removal, 3-tuple-guidance removal — each a named
+  FAIL (the rigging removal was also caught by the original channel
+  fixture, layered coverage working).
 

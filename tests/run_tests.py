@@ -437,6 +437,7 @@ def main():
     test_v0410_fixes(cfg)
     test_v0411_fixes(cfg)
     test_v0412_fixes(cfg)
+    test_v0413_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -1665,10 +1666,11 @@ def test_v0411_fixes(cfg):
           "EXEMPLAR self-test" in msgs3[0]["content"],
           "exemplar missing on later rounds")
     check("v0411:exemplar-protocol-lessons",
-          "returns None" in sysc and "never 'Basic print'" in sysc
-          and "never hardcoded" in sysc,
-          "exemplar must teach print-returns-None, single-token "
-          "names, computed summary")
+          "returns None" in sysc
+          and "never hardcoded" in sysc
+          and "never compare its return value" in sysc,
+          "exemplar must teach print-returns-None and computed "
+          "summary")
 
     # 2. the exemplar must survive .format(): build_messages must
     # not raise (braces live outside SYSTEM_PROMPT)
@@ -1680,8 +1682,10 @@ def test_v0411_fixes(cfg):
     check("v0411:build-messages-no-crash", ok_fmt,
           "exemplar broke SYSTEM_PROMPT.format")
 
-    # 3. a spaced test name gets the NEW foul wording (single token
-    # named explicitly) through a real self-test run
+    # 3. v0.4.11 first policed spaced names; v0.4.13 relaxed that
+    # rule after six correct rounds were denied for it. Spaced names
+    # now CERTIFY — the edge fouls (empty name, hidden FAIL, 80+)
+    # live in the v0413 fixtures.
     src = ("import sys\n"
            "def t():\n"
            "    print('PASS Basic print')\n"
@@ -1691,14 +1695,10 @@ def test_v0411_fixes(cfg):
     f = _tmpfile(src)
     verdict, fb = h.channel_selftest(f, cfg)
     os.unlink(f)
-    joined = "\n".join(fb)
-    check("v0411:spaced-name-foul-verdict",
-          verdict == "fail" and "malformed" in joined,
-          f"verdict={verdict}")
-    check("v0411:spaced-name-foul-names-rule",
-          "ONE token" in joined and "'PASS basic_print'" in joined
-          and "not 'PASS Basic print'" in joined,
-          joined[-200:])
+    check("v0411:spaced-names-now-certify",
+          verdict == "clean"
+          and "SELF-TEST CLEAN. PASS=1 | FAIL=0" in "\n".join(fb),
+          f"verdict={verdict} {fb}")
 
     # 4. version floor (the exact pin moves to the newest fixture)
     check("v0411:version-at-least-0411",
@@ -1800,8 +1800,98 @@ def test_v0412_fixes(cfg):
           "context: 420/1000 tokens used (42% of window" in ajoined,
           [l for l in alogs if l.startswith("context: ")])
 
-    # 5. version
-    check("v0412:version-bumped", h.APP_VERSION == "0.4.12",
+    # 5. version floor (the exact pin moves to the newest fixture)
+    check("v0412:version-at-least-0412",
+          tuple(int(x) for x in h.APP_VERSION.split(".")) >= (0, 4, 12),
+          h.APP_VERSION)
+
+
+def test_v0413_fixes(cfg):
+    """v0.4.13: verdict names relaxed — any non-empty text up to 80
+    chars, spaces and punctuation fine, no hidden FAIL, never empty.
+    Motivated by the 20261203-184419 palindrome run: six genuinely
+    correct rounds were denied purely for spaced names, and the
+    round-8 compliance attempt broke the test harness itself."""
+    print("v0.4.13 relaxed verdict names")
+
+    # 1. the run's exact shape now certifies: descriptive names with
+    # spaces, punctuation AND a colon, honest summary, exit 0
+    src = ("import sys\n"
+           "def is_palindrome(s):\n"
+           "    c = ''.join(ch.lower() for ch in s if ch.isalnum())\n"
+           "    return c == c[::-1]\n"
+           "def t():\n"
+           "    assert is_palindrome('A man, a plan, a canal: Panama')\n"
+           "    assert not is_palindrome('hello')\n"
+           "    print('PASS A man, a plan, a canal: Panama')\n"
+           "    print('PASS hello is not one')\n"
+           "    print('PASS=2 | FAIL=0')\n"
+           "if '--self-test' in sys.argv:\n"
+           "    t()\n")
+    f = _tmpfile(src)
+    verdict, fb = h.channel_selftest(f, cfg)
+    os.unlink(f)
+    check("v0413:spaced-and-punctuated-names-certify",
+          verdict == "clean", f"verdict={verdict} {fb}")
+
+    # 2. edge fouls still foul: empty name, hidden FAIL, >80 chars
+    src = ("import sys\n"
+           "def t():\n"
+           "    print('PASS ')\n"
+           "    print('PASS=1 | FAIL=0')\n"
+           "if '--self-test' in sys.argv:\n"
+           "    t()\n")
+    f = _tmpfile(src)
+    verdict, fb = h.channel_selftest(f, cfg)
+    os.unlink(f)
+    check("v0413:empty-name-still-fails",
+          verdict == "fail", f"verdict={verdict} {fb}")
+
+    src = ("import sys\n"
+           "def t():\n"
+           "    print('PASS works fine FAIL hidden')\n"
+           "    print('PASS=1 | FAIL=0')\n"
+           "if '--self-test' in sys.argv:\n"
+           "    t()\n")
+    f = _tmpfile(src)
+    verdict, fb = h.channel_selftest(f, cfg)
+    os.unlink(f)
+    joined = "\n".join(fb)
+    check("v0413:hidden-fail-still-rigging",
+          verdict == "fail" and "RIGGING" in joined,
+          f"verdict={verdict} {joined[-150:]}")
+
+    src = ("import sys\n"
+           "def t():\n"
+           "    print('PASS ' + 'x' * 90)\n"
+           "    print('PASS=1 | FAIL=0')\n"
+           "if '--self-test' in sys.argv:\n"
+           "    t()\n")
+    f = _tmpfile(src)
+    verdict, fb = h.channel_selftest(f, cfg)
+    os.unlink(f)
+    joined = "\n".join(fb)
+    check("v0413:overlong-name-still-malformed",
+          verdict == "fail" and "malformed" in joined
+          and "at most 80 characters" in joined,
+          f"verdict={verdict} {joined[-150:]}")
+
+    # 3. exemplar teaches the 3-tuple pattern and the relaxed rule
+    import localcoder.prompts as P
+    sysc = P.build_messages(dict(cfg), "b", "", 1, [])[0]["content"]
+    check("v0413:exemplar-teaches-3-tuple",
+          "for name, s, expected in tests:" in sysc
+          and "('basic_palindrome', 'racecar', True)" in sysc
+          and "pass the INPUT to the function, never the name" in sysc,
+          "3-tuple guidance missing from the exemplar")
+    check("v0413:exemplar-names-relaxed-rule",
+          "at most 80 characters" in sysc
+          and "single-token names like 'basic_print' are still the "
+              "safest" in sysc,
+          "relaxed naming rule missing from the exemplar")
+
+    # 4. version
+    check("v0413:version-bumped", h.APP_VERSION == "0.4.13",
           h.APP_VERSION)
 
 
