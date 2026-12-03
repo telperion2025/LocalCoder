@@ -153,7 +153,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.3 (second review).
+its own project home. Version: v0.4.4 (third review).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -194,3 +194,13 @@ v0.4.3 (second full review):
 - The self-test channel treats a nonzero exit code after verdict
   lines as a fail: the program's exit status is a verdict too.
 - transport.chat normalizes a missing/None usage block.
+
+v0.4.4 (third full review):
+- The run_command denylist also scans a quote-stripped copy of the
+  command, so cu''rl / cu$'rl can no longer reassemble into curl
+  after the shell parses it; git push, npx, yarn and apt install are
+  blocked too.
+- Build index is refused (loudly) while a run is in progress —
+  dropping the FTS table mid-run yanks the library out from under
+  the agent.
+- The GUI names a failed config save instead of ignoring it.

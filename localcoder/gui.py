@@ -169,6 +169,14 @@ class HarnessUI:
             self.log_line("INDEX SKIPPED — set the Library field to a "
                           "folder of books/specs first.")
             return
+        if self.run and self.run.is_alive():
+            # (Re)building drops and recreates the chunks table; doing
+            # that mid-run makes the agent's search_library calls fail
+            # on a half-built index. Refuse loudly; wait for the run.
+            self.log_line("INDEX SKIPPED — a run is in progress and a "
+                          "rebuild would yank the library index out "
+                          "from under the agent. Build after the run.")
+            return
         if getattr(self, "indexer", None) and self.indexer.is_alive():
             return
         if index_ok(cfg["library_db"]):
@@ -263,7 +271,11 @@ class HarnessUI:
             self.cfg["temperature"] = float(self.var_temp.get())
         except ValueError:
             pass
-        save_config(self.cfg)
+        if not save_config(self.cfg):
+            # an unwritable home must be named, not silently ignored
+            self.log_line("WARNING: could not save "
+                          "~/.localcoder.json (unwritable?). "
+                          "Settings apply to this session only.")
 
     def on_run(self):
         brief = self.brief_txt.get("1.0", "end").strip()

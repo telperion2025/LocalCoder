@@ -85,7 +85,8 @@ TOOLS_SPEC = [
 _NET_DENYLIST = ("curl", "wget", "nc ", "ncat", "netcat", "ssh ", "scp ",
                  "sftp", "ftp ", "telnet", "pip install", "pip3 install",
                  "npm install", "git clone", "git fetch", "git pull",
-                 "brew install", "rsync ")
+                 "git push", "npx ", "yarn ", "apt install",
+                 "apt-get install", "brew install", "rsync ")
 
 
 class _RedirectRefused(Exception):
@@ -242,8 +243,16 @@ def tool_execute(*, ws, cfg, name, args):
         if name == "run_command":
             if cfg.get("network_mode", "offline") != "open":
                 low = " " + args["command"] + " "
+                # Also scan a quote-stripped copy: bash reassembles
+                # cu''rl / cu$'rl into curl after the shell parses it,
+                # so the raw substring scan alone is trivially evaded
+                # (2026-12-03 review, cycle 4). Deliberate evasion via
+                # other routes (e.g. python urllib) remains a
+                # transcript-audit matter — this is still a word list.
+                low_flat = low.replace("'", "").replace('"', "") \
+                                 .replace("$", "")
                 hit = next((b.strip() for b in _NET_DENYLIST
-                            if b in low), None)
+                            if b in low or b in low_flat), None)
                 if hit is not None:
                     mode = cfg.get("network_mode", "offline")
                     hint = ("use the fetch_url tool instead"

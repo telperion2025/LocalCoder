@@ -428,6 +428,7 @@ def main():
     test_v042_fixes(cfg)
     test_cycle12(cfg)
     test_cycle3(cfg)
+    test_round3(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -867,6 +868,35 @@ def test_cycle3(cfg):
                            "print('PASS=0 | FAIL=1')\n"
                            "import sys; sys.exit(1)\n")
     check("cyc3:exit1-with-fails-is-fail", verdict == "fail", verdict)
+
+
+
+
+def test_round3(cfg):
+    """Third-review fixes: denylist quoting-evasion scan and the new
+    network-capable entries (git push / npx / yarn / apt install)."""
+    print("third review fixes")
+    ws = tempfile.mkdtemp(prefix="lc3r-")
+    off = dict(cfg, network_mode="offline")
+
+    evasions = ["cu''rl http://x", "cu$'rl' http://x", 'cu"rl" http://x']
+    for cmd in evasions:
+        r = h.tool_execute(ws=ws, cfg=off, name="run_command",
+                           args={"command": cmd})
+        check(f"r3:quote-evasion-blocked {cmd[:10]!r}",
+              r.startswith("ERROR") and "blocked" in r, r[:80])
+    for cmd in ["git push", "npx make-app", "yarn add left-pad",
+                "apt install nc"]:
+        r = h.tool_execute(ws=ws, cfg=off, name="run_command",
+                           args={"command": cmd})
+        check(f"r3:net-capable-blocked {cmd.split()[0]}",
+              r.startswith("ERROR") and "blocked" in r, r[:80])
+    # honest commands still run in offline mode
+    for cmd in ["echo hi", "ls", "printf '%s' ok"]:
+        r = h.tool_execute(ws=ws, cfg=off, name="run_command",
+                           args={"command": cmd})
+        check(f"r3:offline-still-runs {cmd.split()[0]}",
+              not r.startswith("ERROR"), r[:60])
 
 
 if __name__ == "__main__":
