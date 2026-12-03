@@ -5,7 +5,7 @@ and scripting work on machines with no display."""
 from .config import (APP_NAME, APP_VERSION, DEFAULT_CONFIG,
                      load_config, save_config)
 from .docs import read_document
-from .transport import http_json, check_identity, chat
+from .transport import http_json, check_identity, list_models, chat
 from .tools import (TOOLS_SPEC, tool_execute, _http_get,
                     _domain_allowed, _clip)
 from .prompts import (SYSTEM_PROMPT, AGENT_PROMPT_ADDENDUM,

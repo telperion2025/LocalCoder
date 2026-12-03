@@ -14,25 +14,38 @@ def http_json(method, url, payload, api_key, timeout_s):
         body = resp.read().decode("utf-8", errors="replace")
     return json.loads(body) if body else {}
 
+def list_models(cfg, timeout_s=10):
+    """v0.4.9: the model names resident on the endpoint.
 
-def check_identity(cfg, timeout_s=10):
-    """v3.4 identity guard: the configured model must be resident."""
+    Returns (names, None) on success or (None, error) if the endpoint
+    cannot be reached or answers garbage. Shared by the identity guard
+    and the GUI's auto-set-model sync, so both see the same truth.
+    """
     url = cfg["endpoint"].rstrip("/") + "/models"
     try:
         resp = http_json("GET", url, None, cfg.get("api_key", ""), timeout_s)
     except Exception as exc:
-        return False, f"cannot reach model server at {cfg['endpoint']}: {exc}"
+        return None, f"cannot reach model server at {cfg['endpoint']}: {exc}"
     names = []
-    for item in resp.get("data", []):
-        if isinstance(item, dict) and item.get("id"):
-            names.append(item["id"])
+    data = resp.get("data", []) if isinstance(resp, dict) else []
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict) and item.get("id"):
+                names.append(str(item["id"]))
+    return names, None
+
+def check_identity(cfg, timeout_s=10):
+    """v3.4 identity guard: the configured model must be resident."""
+    names, err = list_models(cfg, timeout_s)
+    if err is not None:
+        return False, err
     want = cfg["model"]
     if want in names:
         return True, f"identity guard OK: server lists '{want}'"
     return False, (f"identity guard REFUSED: configured model '{want}' is not "
                    f"one of the resident models {names}. "
-                   "Load the right model or fix the Model field.")
-
+                   "Start the right model or press Check server to "
+                   "auto-set the model name.")
 
 def chat(cfg, messages, timeout_s, tools=None):
     url = cfg["endpoint"].rstrip("/") + "/chat/completions"
