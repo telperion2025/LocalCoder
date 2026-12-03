@@ -1,0 +1,285 @@
+"""HarnessRun: the worker thread driving rounds, the agent tool
+phase, and the verification pipeline. Transport calls go through the
+module attribute (transport.chat) so tests can patch them."""
+import json
+import os
+import threading
+import time
+
+from . import transport
+from .channels import channel_lint, channel_selftest
+from .prompts import build_messages, extract_code_block
+from .tools import TOOLS_SPEC, tool_execute
+
+class HarnessRun(threading.Thread):
+    def __init__(self, cfg, brief, docs, log_fn, done_fn):
+        super().__init__(daemon=True)
+        self.cfg = cfg
+        self.brief = brief.strip()
+        self.docs = docs
+        self.log_fn = log_fn
+        self.done_fn = done_fn
+        self.stop_flag = threading.Event()
+        self.run_dir = None
+        self.ws_dir = None
+
+    def stop(self):
+        self.stop_flag.set()
+
+    def log(self, msg):
+        self.log_fn(f"[{time.strftime('%H:%M:%S')}] {msg}")
+
+    def mk_run_dir(self):
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        base = os.path.join(self.cfg["runs_dir"], stamp)
+        os.makedirs(base, exist_ok=True)
+        self.run_dir = base
+        return base
+
+    def write(self, name, content):
+        with open(os.path.join(self.run_dir, name), "w",
+                  encoding="utf-8") as f:
+            f.write(content)
+
+    def chat_interruptible(self, cfg, messages, timeout_s, tools=None):
+        """Chat call that yields to STOP. Returns chat's (content, usage,
+        tool_calls), or None if STOP was requested while waiting (the
+        in-flight request is abandoned on the wire; the server may still
+        finish generating, its reply is ignored, the slot frees itself)."""
+        result = {}
+
+        def worker():
+            try:
+                result["out"] = transport.chat(cfg, messages, timeout_s,
+                                     tools=tools)
+            except Exception as exc:
+                result["err"] = exc
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        while t.is_alive():
+            t.join(0.25)
+            if self.stop_flag.is_set():
+                return None
+        if "err" in result:
+            raise result["err"]
+        return result["out"]
+
+    def _agent_phase(self, cfg, messages):
+        """OpenCode-style tool-use loop for one round. The model may call
+        tools (list/read/write/edit/run_command) inside its private
+        workspace until it produces a final reply. Everything is bounded:
+        per-call watchdog, total tool-call count, total wall clock. Returns
+        (final_content, transcript) or None if the phase was aborted."""
+        deadline = time.time() + int(cfg["agent_phase_timeout_s"])
+        budget = int(cfg["agent_max_tool_calls"])
+        warn = int(cfg["ctx_warning_tokens"])
+        warned = False
+        calls = 0
+        transcript = list(messages)
+        # Tools on offer depend on the network policy: offline runs
+        # never see fetch_url.
+        mode = cfg.get("network_mode", "offline")
+        offered_tools = [t for t in TOOLS_SPEC
+                         if mode != "offline"
+                         or t["function"]["name"] != "fetch_url"]
+        while True:
+            if self.stop_flag.is_set():
+                return None
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                self.log(f"AGENT PHASE TIMED OUT after "
+                         f"{cfg['agent_phase_timeout_s']}s — the tool loop "
+                         f"did not converge to a final reply.")
+                return None
+            # Clamp each chat call to the phase deadline so the bound is
+            # real: the phase cannot overrun by a whole chat_timeout_s.
+            per_call = max(60, min(int(cfg["chat_timeout_s"]),
+                                   int(remaining)))
+            tools = offered_tools if calls < budget else None
+            try:
+                outcome = self.chat_interruptible(cfg, transcript,
+                                                  per_call, tools=tools)
+            except Exception as exc:
+                self.log(f"MODEL CALL FAILED (agent phase): {exc}")
+                return None
+            if outcome is None:
+                self.log("STOP — abandoning in-flight generation.")
+                return None
+            content, usage, tool_calls = outcome
+            in_tok = usage.get("prompt_tokens", 0)
+            out_tok = usage.get("completion_tokens", 0)
+            if in_tok > warn and not warned:
+                warned = True
+                self.log(f"WARNING: agent transcript already {in_tok} "
+                         f"tokens (> {warn}); keep tool outputs short.")
+            if tool_calls:
+                if tools is None:
+                    # Budget exhausted: refuse execution loudly, do not
+                    # run hallucinated tool calls past the budget.
+                    self.log("agent: tool call REFUSED — tool budget "
+                             "exhausted; a final answer is required.")
+                    transcript.append({"role": "assistant",
+                                       "content": content or None,
+                                       "tool_calls": tool_calls})
+                    for tc in tool_calls:
+                        transcript.append(
+                            {"role": "tool", "tool_call_id": tc["id"],
+                             "content": "ERROR: the tool budget is "
+                             "exhausted; tools are no longer available. "
+                             "Reply with your final answer now."})
+                    continue
+                self.log(f"agent: {len(tool_calls)} tool call(s) "
+                         f"({in_tok} in / {out_tok} out tokens)")
+                transcript.append({"role": "assistant",
+                                   "content": content or None,
+                                   "tool_calls": tool_calls})
+                for tc in tool_calls:
+                    fname = tc["function"]["name"]
+                    try:
+                        fargs = json.loads(
+                            tc["function"].get("arguments") or "{}")
+                    except ValueError as exc:
+                        fargs = None
+                        result = f"ERROR: malformed tool arguments: {exc}"
+                    if fargs is not None:
+                        self.log(f"  tool: {fname}("
+                                 + ", ".join(sorted(fargs)) + ")")
+                        result = tool_execute(ws=self.ws_dir, cfg=cfg,
+                                              name=fname, args=fargs)
+                    transcript.append({"role": "tool",
+                                       "tool_call_id": tc["id"],
+                                       "content": result})
+                    calls += 1
+                if calls >= budget:
+                    self.log(f"tool budget ({budget}) reached — "
+                             "final reply without tools now.")
+                continue
+            # No tool calls: final reply.
+            self.log(f"model returned {in_tok} in / {out_tok} out tokens "
+                     f"(final agent reply, {calls} tool call(s) used)")
+            return content, transcript
+
+    def run(self):
+        cfg = self.cfg
+        try:
+            self._run_loop()
+        except Exception as exc:  # harness-side failures must be loud
+            self.log(f"HARNESS ERROR: {exc!r}")
+        finally:
+            self.done_fn()
+
+    def _run_loop(self):
+        cfg = self.cfg
+        self.log(f"run starting, model={cfg['model']}, "
+                 f"round_cap={cfg['round_cap']}")
+        ok, msg = transport.check_identity(cfg)
+        self.log(msg)
+        if not ok:
+            self.log("run refused by identity guard.")
+            return
+
+        run_dir = self.mk_run_dir()
+        self.log(f"run directory: {run_dir}")
+
+        brief_path = os.path.join(run_dir, "brief.txt")
+        with open(brief_path, "w", encoding="utf-8") as f:
+            f.write(self.brief + "\n")
+        if self.docs:
+            self.write("reference-docs.txt", self.docs)
+
+        prior_code = None
+        errors = []
+        rounds = int(cfg["round_cap"])
+        agent_mode = bool(cfg.get("agent_mode"))
+        if agent_mode:
+            self.ws_dir = os.path.join(run_dir, "ws")
+            os.makedirs(self.ws_dir, exist_ok=True)
+            self.log(f"agent mode: workspace {self.ws_dir}")
+        for round_no in range(1, rounds + 1):
+            if self.stop_flag.is_set():
+                self.log(f"STOP requested — run terminated at round {round_no}.")
+                return
+
+            self.log(f"--- ROUND {round_no}/{rounds} — generating "
+                      f"(temperature={cfg['temperature']})")
+            messages = build_messages(cfg, self.brief, self.docs,
+                                      round_no, errors)
+            # v0.1: prior code re-injection handled via PREVIOUS ERRORS;
+            # full-code presence feedback is a planned channel.
+            if agent_mode:
+                agent_out = self._agent_phase(cfg, messages)
+                if agent_out is None:
+                    return
+                content, _transcript = agent_out
+                prog = os.path.join(self.ws_dir, "program.py")
+                if os.path.exists(prog):
+                    with open(prog, "r", encoding="utf-8") as f:
+                        code = f.read()
+                else:
+                    code = extract_code_block(content)
+                    if not code:
+                        self.log("EXTRACTION FAIL (agent): program.py was "
+                                 "never written and the final reply had no "
+                                 "```python block. Re-rounding.")
+                        errors = ["You did not write program.py to the "
+                                  "workspace and your final reply had no "
+                                  "code block. Use write_file to create "
+                                  "program.py before answering."]
+                        self.write(f"round-{round_no}-raw.txt", content)
+                        continue
+            else:
+                try:
+                    outcome = self.chat_interruptible(
+                        cfg, messages, int(cfg["chat_timeout_s"]))
+                except Exception as exc:
+                    self.log(f"MODEL CALL FAILED (after "
+                             f"{cfg['chat_timeout_s']}s bound): {exc}")
+                    return
+                if outcome is None:
+                    self.log("STOP — abandoning in-flight generation "
+                             "(the reply is ignored; the server slot frees "
+                             "itself when the request completes).")
+                    return
+                content, usage, _tool_calls = outcome
+                in_tok = usage.get("prompt_tokens", 0)
+                warn = int(cfg["ctx_warning_tokens"])
+                if in_tok > warn and round_no == 1:
+                    self.log(f"WARNING: prompt already {in_tok} tokens "
+                             f"(> {warn}); expect few feedback rounds "
+                             "before context exhaustion.")
+                self.log(f"model returned {in_tok} in / "
+                         f"{usage.get('completion_tokens', 0)} out tokens")
+                code = extract_code_block(content)
+                if not code:
+                    self.log("EXTRACTION FAIL: no ```python code block in "
+                             "reply. Re-rounding with an explicit reminder.")
+                    errors = ["Your previous reply contained no ```python "
+                              "code block. Output the program inside one, "
+                              "nothing else."]
+                    self.write(f"round-{round_no}-raw.txt", content)
+                    continue
+
+            artifact = os.path.join(run_dir, f"round-{round_no}.py")
+            self.write(f"round-{round_no}.py", code)
+
+            # Channel A: lint
+            ok_lint, lint_msg = channel_lint(artifact, cfg)
+            self.log(lint_msg.splitlines()[0])
+            if not ok_lint:
+                errors = lint_msg.splitlines()
+                continue
+
+            # Channel B/C: bounded self-test
+            verdict, feedback = channel_selftest(artifact, cfg)
+            for line in feedback[:8]:
+                self.log("  " + line)
+            if verdict == "clean":
+                self.log(f"RUN CLEAN at round {round_no}. Artifact: "
+                         f"round-{round_no}.py in {run_dir}")
+                return
+            errors = feedback
+
+        self.log(f"ROUND CAP REACHED ({rounds}) without a clean round. "
+                 f"Last artifact: round-{round_no}.py in {run_dir}")
+

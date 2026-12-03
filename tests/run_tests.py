@@ -14,18 +14,12 @@ import os
 import sys
 import tempfile
 import time
-import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
-# Import harness without needing a display for tkinter.
-for _name in ("tkinter", "tkinter.ttk", "tkinter.scrolledtext",
-              "tkinter.filedialog", "tkinter.messagebox"):
-    sys.modules.setdefault(_name, types.ModuleType(_name))
-
-import harness as h  # noqa: E402
+import localcoder as h  # noqa: E402
 
 PASS = FAIL = 0
 FAILURES = []
@@ -157,16 +151,16 @@ def _scripted_run(cfg, seq, capture_tools=None):
         msg = seq.pop(0)
         return (msg["content"], msg["usage"], msg["tool_calls"])
 
-    orig_chat, orig_ident = h.chat, h.check_identity
-    h.chat = fake_chat
-    h.check_identity = lambda c, timeout_s=10: (True, "identity stubbed OK")
+    orig_chat, orig_ident = h.transport.chat, h.transport.check_identity
+    h.transport.chat = fake_chat
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "identity stubbed OK")
     logs = []
     try:
         run = h.HarnessRun(cfg, "b", "", logs.append, lambda: None)
         run.run()
     finally:
-        h.chat = orig_chat
-        h.check_identity = orig_ident
+        h.transport.chat = orig_chat
+        h.transport.check_identity = orig_ident
     return logs, "\n".join(logs)
 
 
@@ -341,8 +335,8 @@ def test_network_policy(cfg):
         seen.append(url)
         return 200, "x" * 9000
 
-    orig_get = h._http_get
-    h._http_get = fake_get
+    orig_get = h.tools._http_get
+    h.tools._http_get = fake_get
     try:
         r = h.tool_execute(ws=ws,
                            cfg=dict(cfg, network_mode="fetch",
@@ -367,7 +361,7 @@ def test_network_policy(cfg):
                            args={"url": "ftp://evil.com/"})
         check("net:fetch-https-only", r.startswith("ERROR"), r)
     finally:
-        h._http_get = orig_get
+        h.tools._http_get = orig_get
 
     # offline agent runs must not even be offered fetch_url
     offered = []

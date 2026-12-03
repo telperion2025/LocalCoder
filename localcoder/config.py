@@ -1,0 +1,65 @@
+"""Application identity, defaults, and config persistence."""
+import json
+import os
+import sys
+
+APP_NAME = "LocalCoder"
+APP_VERSION = "0.3.0"
+
+# --------------------------------------------------------------------------
+# Config
+# --------------------------------------------------------------------------
+
+DEFAULT_CONFIG = {
+    "endpoint": "http://127.0.0.1:8080/v1",
+    "model": "ministral-3b",
+    "api_key": "local",
+    "temperature": 0.2,
+    "max_tokens": 4096,
+    "ctx_warning_tokens": 8000,
+    "round_cap": 8,
+    "chat_timeout_s": 1200,
+    "lint_timeout_s": 30,
+    "self_test_timeout_s": 120,
+    "self_test_arg": "--self-test",
+    "python_bin": sys.executable or "python3",
+    "doc_char_budget": 6000,
+    "runs_dir": os.path.expanduser("~/vibe-harness-runs"),
+    # --- agent mode (v0.2, OpenCode-inspired tool use) ---
+    "agent_mode": False,
+    "agent_max_tool_calls": 12,     # per round, not per run
+    "agent_tool_timeout_s": 30,     # per run_command tool call
+    "agent_phase_timeout_s": 900,   # wall clock for one round's tool phase
+    # --- network policy (v0.3) ---
+    # "offline": no network of any kind (denylist on run_command,
+    #   fetch_url not offered). "fetch": run_command still denylisted,
+    #   network only via the audited fetch_url tool + domain allowlist.
+    #   "open": no restrictions (power user; audit the transcript).
+    "network_mode": "offline",
+    "fetch_allowlist": "",          # comma-separated domains, "" = allow all
+}
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    path = os.path.expanduser(f"~/.{APP_NAME}.json")
+    legacy = os.path.expanduser("~/.vibe-code-harness.json")
+    for candidate in (path, legacy):
+        try:
+            with open(candidate, "r", encoding="utf-8") as f:
+                cfg.update(json.load(f))
+            break
+        except (OSError, ValueError):
+            pass
+    return cfg
+
+
+def save_config(cfg):
+    path = os.path.expanduser(f"~/.{APP_NAME}.json")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+        return True
+    except OSError:
+        return False
+

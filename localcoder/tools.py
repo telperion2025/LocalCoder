@@ -1,0 +1,200 @@
+"""Agent tools: bounded, loud, workspace-confined execution.
+Every tool failure is returned as ERROR: text the model can read;
+nothing raises, nothing hangs, nothing leaves the workspace."""
+import os
+import subprocess
+import urllib.parse
+import urllib.request
+
+from .channels import _run
+
+TOOLS_SPEC = [
+    {"type": "function", "function": {
+        "name": "list_files",
+        "description": "List every file in the workspace, one path per "
+                       "line. Start here to see what already exists.",
+        "parameters": {"type": "object", "properties": {},
+                       "required": []}}},
+    {"type": "function", "function": {
+        "name": "read_file",
+        "description": "Read a workspace file, lines numbered.",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string", "description": "workspace-relative"},
+            "offset": {"type": "integer", "description": "0-based start"},
+            "limit": {"type": "integer", "description": "max lines"}},
+            "required": ["path"]}}},
+    {"type": "function", "function": {
+        "name": "write_file",
+        "description": "Create or overwrite a workspace file.",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"},
+            "content": {"type": "string"}},
+            "required": ["path", "content"]}}},
+    {"type": "function", "function": {
+        "name": "edit_file",
+        "description": "Replace old_string with new_string in a file. "
+                       "old_string must occur exactly once.",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"},
+            "old_string": {"type": "string"},
+            "new_string": {"type": "string"}},
+            "required": ["path", "old_string", "new_string"]}}},
+    {"type": "function", "function": {
+        "name": "run_command",
+        "description": "Run a shell command inside the workspace "
+                       "(like bash). Bounded by a watchdog; output is "
+                       "truncated. Network commands are blocked unless "
+                       "the harness runs in open network mode.",
+        "parameters": {"type": "object", "properties": {
+            "command": {"type": "string"},
+            "timeout_s": {"type": "integer",
+                          "description": "max seconds, default 20"}},
+            "required": ["command"]}}},
+    {"type": "function", "function": {
+        "name": "fetch_url",
+        "description": "Fetch a http(s) URL and return the response "
+                       "body (clipped). GET only — no request bodies, "
+                       "no headers, so nothing leaves the machine but "
+                       "the URL itself. Subject to the run's domain "
+                       "allowlist.",
+        "parameters": {"type": "object", "properties": {
+            "url": {"type": "string"}},
+            "required": ["url"]}}},
+]
+
+# Substring denylist for run_command when network_mode is not "open".
+# Honest limitation: it is a word list, not an OS-level sandbox — a
+# determined script can route around it (e.g. via python's urllib). It
+# makes accidental network use loud; deliberate evasion is a transcript-
+# audit matter. True isolation needs sandbox-exec/containers (v0.4+).
+_NET_DENYLIST = ("curl", "wget", "nc ", "ncat", "netcat", "ssh ", "scp ",
+                 "sftp", "ftp ", "telnet", "pip install", "pip3 install",
+                 "npm install", "git clone", "git fetch", "git pull",
+                 "brew install", "rsync ")
+
+
+def _http_get(url, timeout_s):
+    """Bounded GET for the fetch_url tool. Returns (status, body)."""
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "LocalCoder/0.3"})
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        return resp.status, resp.read(262144).decode(
+            "utf-8", errors="replace")
+
+
+def _domain_allowed(url, allowlist):
+    """Empty allowlist = allow all. Otherwise the host must match one
+    of the comma-separated domains (exact or a subdomain of it)."""
+    domains = [d.strip().lower() for d in allowlist.split(",") if d.strip()]
+    if not domains:
+        return True
+    host = urllib.parse.urlparse(url).hostname or ""
+    host = host.lower()
+    return any(host == d or host.endswith("." + d) for d in domains)
+
+_TOOL_OUTPUT_CHARS = 4000
+
+
+def _clip(text, limit=_TOOL_OUTPUT_CHARS):
+    text = text or ""
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return (text[:half] + "\n...[truncated "
+            f"{len(text) - limit} chars]...\n" + text[-half:])
+
+
+def _safe_path(ws, rel):
+    """Confine tool file access to the workspace subtree, symlink-proofed."""
+    root = os.path.realpath(ws)
+    p = os.path.realpath(os.path.join(ws, rel) if not os.path.isabs(rel)
+                         else rel)
+    if p != root and not p.startswith(root + os.sep):
+        raise ValueError(f"path escapes the workspace: {rel}")
+    return p
+
+
+def tool_execute(*, ws, cfg, name, args):
+    """Bounded, loud execution of one tool call. Keyword-only so a
+    swapped-argument bug is an interpreter error, not a silent one
+    (the twice-made fixture mistake of 2026-12). Never raises; failures
+    are returned as ERROR: text so the model can read and react."""
+    try:
+        if name == "fetch_url":
+            if cfg.get("network_mode", "offline") == "offline":
+                return ("ERROR: this run is offline; fetch_url is not "
+                        "available. Work without network access.")
+            url = args["url"]
+            if not url.lower().startswith(("http://", "https://")):
+                return f"ERROR: only http(s) URLs, got {url!r}"
+            if not _domain_allowed(url, cfg.get("fetch_allowlist", "")):
+                allow = cfg.get("fetch_allowlist", "")
+                return ("ERROR: domain not in this run's allowlist "
+                        f"({allow}). Ask the operator or work offline.")
+            timeout = min(int(cfg["agent_tool_timeout_s"]), 30)
+            status, body = _http_get(url, timeout)
+            return _clip(f"HTTP {status}\n" + body)
+        if name == "list_files":
+            entries = []
+            for dirpath, dirnames, filenames in os.walk(ws):
+                dirnames[:] = [d for d in dirnames
+                               if not d.startswith(".")]
+                rel = os.path.relpath(dirpath, ws)
+                for fn in sorted(filenames):
+                    entries.append(fn if rel == "."
+                                   else os.path.join(rel, fn))
+            return _clip("\n".join(entries[:400]) or "(workspace empty)")
+        if name == "read_file":
+            p = _safe_path(ws, args["path"])
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+            off = int(args.get("offset") or 0)
+            lim = int(args.get("limit") or 500)
+            window = lines[off:off + lim]
+            return _clip("\n".join(
+                f"{i + off + 1:5d}: {l}" for i, l in enumerate(window))
+                or "(empty file)")
+        if name == "write_file":
+            p = _safe_path(ws, args["path"])
+            os.makedirs(os.path.dirname(p) or ws, exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(args["content"])
+            return f"wrote {len(args['content'])} chars to {args['path']}"
+        if name == "edit_file":
+            p = _safe_path(ws, args["path"])
+            with open(p, "r", encoding="utf-8") as f:
+                text = f.read()
+            old, new = args["old_string"], args["new_string"]
+            n = text.count(old)
+            if n == 0:
+                return f"ERROR: old_string not found in {args['path']}"
+            if n > 1:
+                return (f"ERROR: old_string occurs {n} times in "
+                        f"{args['path']}; make it unique.")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(text.replace(old, new, 1))
+            return f"edited {args['path']}"
+        if name == "run_command":
+            if cfg.get("network_mode", "offline") != "open":
+                low = " " + args["command"] + " "
+                hit = next((b.strip() for b in _NET_DENYLIST
+                            if b in low), None)
+                if hit is not None:
+                    mode = cfg.get("network_mode", "offline")
+                    hint = ("use the fetch_url tool instead"
+                            if mode == "fetch" else
+                            "this run is offline; work without network")
+                    return (f"ERROR: '{hit}' is blocked — network "
+                            f"commands are disabled in {mode} mode "
+                            f"({hint}).")
+            budget = int(cfg["agent_tool_timeout_s"])
+            timeout = min(int(args.get("timeout_s") or 20), budget)
+            code, out, timed_out = _run(["bash", "-c", args["command"]],
+                                        timeout, cwd=ws)
+            head = f"exit={code}" + (" — TIMED OUT after "
+                                    f"{timeout}s" if timed_out else "")
+            return _clip(head + "\n" + (out or "(no output)"))
+        return f"ERROR: unknown tool '{name}'"
+    except Exception as exc:
+        return f"ERROR: {type(exc).__name__}: {exc}"
+
