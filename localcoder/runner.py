@@ -34,14 +34,31 @@ class HarnessRun(threading.Thread):
         stamp = time.strftime("%Y%m%d-%H%M%S")
         base = os.path.join(self.cfg["runs_dir"], stamp)
         n = 1
-        while os.path.exists(base) and os.listdir(base):
+        while True:
             # two runs in the same second must not share a directory
-            # (briefs and artifacts would mix silently)
-            n += 1
-            base = os.path.join(self.cfg["runs_dir"], f"{stamp}-{n}")
-        os.makedirs(base, exist_ok=True)
-        self.run_dir = base
-        return base
+            # (briefs and artifacts would mix silently). The old
+            # exists()-then-makedirs check raced: two threads both saw
+            # "missing" and makedirs(exist_ok=True) masked the loss.
+            # The .owner marker is created with O_EXCL, the one atomic
+            # "we own it" primitive (2026-12-06 review, cycle 3).
+            try:
+                os.makedirs(base, exist_ok=True)
+                if os.listdir(base):
+                    n += 1
+                    base = os.path.join(self.cfg["runs_dir"],
+                                        f"{stamp}-{n}")
+                    continue
+                fd = os.open(os.path.join(base, ".owner"),
+                             os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, f"{os.getpid()}:{threading.get_ident()}"
+                         .encode())
+                os.close(fd)
+                self.run_dir = base
+                return base
+            except FileExistsError:
+                n += 1
+                base = os.path.join(self.cfg["runs_dir"],
+                                    f"{stamp}-{n}")
 
     def write(self, name, content):
         with open(os.path.join(self.run_dir, name), "w",
@@ -71,6 +88,33 @@ class HarnessRun(threading.Thread):
         if "err" in result:
             raise result["err"]
         return result["out"]
+
+    def _bounded_tool_execute(self, cfg, name, args, timeout_s):
+        """tool_execute in a helper thread with its own watchdog.
+        File tools have no internal bound: read_file on a FIFO (a
+        workspace can contain one) or a hung filesystem blocks the
+        open() forever, which used to hang the whole agent phase past
+        every deadline — STOP could not interrupt it because the run
+        thread itself was the one blocked (2026-12-06 review, cycle 2).
+        Returns the tool result string, or None if the call is still
+        hung at the bound (the helper stays behind as a daemon)."""
+        box = {}
+
+        def work():
+            try:
+                box["r"] = tool_execute(ws=self.ws_dir, cfg=cfg,
+                                        name=name, args=args)
+            except Exception as exc:  # tool_execute never raises; belt
+                box["e"] = exc
+
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        t.join(timeout_s)
+        if t.is_alive():
+            return None
+        if "e" in box:
+            raise box["e"]
+        return box.get("r")
 
     def _agent_phase(self, cfg, messages):
         """OpenCode-style tool-use loop for one round. The model may call
@@ -218,8 +262,23 @@ class HarnessRun(threading.Thread):
                     else:
                         self.log(f"  tool: {fname}("
                                  + ", ".join(sorted(fargs)) + ")")
-                        result = tool_execute(ws=self.ws_dir, cfg=cfg,
-                                              name=fname, args=fargs)
+                        # bound the call (FIFO/hung-fs hangs, cycle 2);
+                        # generous over the run_command/fetch bounds.
+                        # agent_tool_hang_cap_s overrides for tests.
+                        tool_cap = int(cfg.get("agent_tool_hang_cap_s",
+                                               0)) or max(
+                            30, int(cfg["agent_tool_timeout_s"]) + 30)
+                        tool_cap = max(3, tool_cap)
+                        result = self._bounded_tool_execute(
+                            cfg, fname, fargs, tool_cap)
+                        if result is None:
+                            self.log(
+                                f"AGENT PHASE ABORTED: tool {fname} is "
+                                f"still hung after {tool_cap}s (an "
+                                "unreadable file, a FIFO, or a dead "
+                                "filesystem). The call cannot be "
+                                "killed safely; aborting the phase.")
+                            return None
                     transcript.append({"role": "tool",
                                        "tool_call_id": cid,
                                        "content": result})

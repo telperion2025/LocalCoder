@@ -1105,6 +1105,12 @@ def test_cycle5(cfg):
             c, u, tc = T.chat({"endpoint": "x", "model": "m",
                                "temperature": 0.2, "max_tokens": 5},
                               [], 5)
+        except Exception as exc:
+            # a mutation that makes chat raise must be a named FAIL,
+            # not a battery crash (2026-12-06 mutation-testing lesson)
+            check(f"c5:usage-normalized {type(usage).__name__}",
+                  False, f"chat raised {exc!r}")
+            continue
         finally:
             T.http_json = old
         check(f"c5:usage-normalized {type(usage).__name__}",
@@ -1190,6 +1196,105 @@ def test_cycle5(cfg):
     from localcoder.config import save_config
     saved = save_config({"endpoint": "x", "weird": {1, 2}})
     check("c5:save-nonserializable-false", saved is False, repr(saved))
+
+    # -- cycle 2 (sixth review): a hung file tool aborts the phase
+    #    with a named error instead of hanging the run forever --
+    mk = {"i": 0}
+
+    def fifo_chat(cfg, messages, timeout_s, tools=None):
+        mk["i"] += 1
+        if mk["i"] == 1:
+            return ("", {"prompt_tokens": 1, "completion_tokens": 1},
+                    [{"id": "m", "function": {
+                        "name": "run_command",
+                        "arguments": '{"command": "mkfifo pipe"}'}}])
+        if mk["i"] == 2:
+            return ("", {"prompt_tokens": 1, "completion_tokens": 1},
+                    [{"id": "r", "function": {
+                        "name": "read_file",
+                        "arguments": '{"path": "pipe"}'}}])
+        return ("done", {"prompt_tokens": 1, "completion_tokens": 1}, [])
+
+    logs = []
+    h.transport.chat = fifo_chat
+    old_ident = h.transport.check_identity
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+    with tempfile.TemporaryDirectory(prefix="lc6a-") as rd:
+        fcfg = dict(cfg, agent_mode=True, agent_max_tool_calls=4,
+                    round_cap=1, runs_dir=rd, chat_timeout_s=30,
+                    ctx_warning_tokens=99999, agent_phase_timeout_s=600,
+                    agent_tool_hang_cap_s=3)
+        try:
+            h.HarnessRun(fcfg, "brief", "", logs.append,
+                         lambda: None).run()
+        finally:
+            h.transport.chat = old_chat
+            h.transport.check_identity = old_ident
+        check("c6:hung-tool-aborts-phase",
+              any("still hung" in l for l in logs)
+              and not any("HARNESS ERROR" in l for l in logs),
+              (logs[-1][:80] if logs else "(no logs)"))
+        # a normal tool call under the same wrapper still returns
+        mk["i"] = 100
+
+        def plain_chat(cfg, messages, timeout_s, tools=None):
+            return ("", {"prompt_tokens": 1, "completion_tokens": 1},
+                    [{"id": "w", "function": {
+                        "name": "write_file",
+                        "arguments": '{"path": "x.txt", '
+                                     '"content": "ok"}'}}])
+        logs2 = []
+        h.transport.chat = plain_chat
+        h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+
+        def final_chat(cfg, messages, timeout_s, tools=None):
+            return ("```python\nprint('PASS t1')\n"
+                    "print('PASS=1 | FAIL=0')\n```",
+                    {"prompt_tokens": 1, "completion_tokens": 1}, [])
+        try:
+            run2 = h.HarnessRun(dict(fcfg), "brief", "", logs2.append,
+                                lambda: None)
+            h.transport.chat = plain_chat
+            run2.run()
+            check("c6:tool-wrapper-transparent",
+                  any("tool: write_file" in l for l in logs2)
+                  and not any("HARNESS ERROR" in l for l in logs2)
+                  and not any("still hung" in l for l in logs2),
+                  (logs2[-1][:80] if logs2 else "(no logs)"))
+        finally:
+            h.transport.chat = old_chat
+            h.transport.check_identity = old_ident
+
+    # -- cycle 6 (sixth review): rebuilding the index never exposes a
+    #    missing-table window to concurrent searchers --
+    import threading as _th
+    with tempfile.TemporaryDirectory(prefix="lc6b-") as cd:
+        for i in range(6):
+            with open(os.path.join(cd, f"b{i}.txt"), "w") as f:
+                f.write("needle word " * 2000)
+        with tempfile.TemporaryDirectory(prefix="lc6c-") as dd:
+            dbp = os.path.join(dd, "lib.db")
+            h.build_index(cd, dbp)
+            errs = {"n": 0}
+            stopflag = {"v": False}
+
+            def _sr():
+                while not stopflag["v"]:
+                    r = h.search_library(dbp, "needle", 2)
+                    if r.startswith("ERROR"):
+                        errs["n"] += 1
+            ths = [_th.Thread(target=_sr, daemon=True) for _ in range(3)]
+            for t in ths:
+                t.start()
+            h.build_index(cd, dbp)  # rebuild under load
+            stopflag["v"] = True
+            for t in ths:
+                t.join(2)
+            check("c6:rebuild-transparent", errs["n"] == 0,
+                  f"{errs['n']} search errors mid-rebuild")
+            check("c6:index-usable-after-rebuild",
+                  "passage" in h.search_library(dbp, "needle", 1),
+                  "(no passages)")
 
 
 if __name__ == "__main__":

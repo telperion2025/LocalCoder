@@ -153,7 +153,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.6 (fifth review).
+its own project home. Version: v0.4.7 (sixth review).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -255,3 +255,21 @@ v0.4.6 (fifth full review):
   names it) instead of crashing the callback.
 - The "crashed" verdict message now also names decorated verdict
   lines (ANSI color codes) as a possible cause.
+
+v0.4.7 (sixth full review):
+- Agent tool calls run under a watchdog: read_file on a FIFO (or a
+  hung filesystem) used to block the run thread forever — past every
+  deadline and immune to STOP. A still-hung tool now aborts the phase
+  with a named error (agent_tool_hang_cap_s overrides the bound for
+  tests).
+- Same-second run directories no longer race: the exists()-then-
+  makedirs check let two starting runs share a directory (briefs and
+  artifacts mixed silently); the claim is now an atomic O_EXCL .owner
+  marker. Verified with 8 concurrent same-stamp runs.
+- Index rebuilds are transparent: the build fills chunks_new and swaps
+  atomically, so concurrent search_library calls never see a missing
+  table (previously "no such table: chunks" mid-rebuild).
+- The battery was mutation-tested: every guard fixture was temporarily
+  reverted and confirmed to fail the battery; the usage-normalization
+  fixture now converts a crashing mutation into a named FAIL instead
+  of a battery traceback.

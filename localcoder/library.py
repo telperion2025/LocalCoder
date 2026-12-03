@@ -124,9 +124,18 @@ def build_index(corpus_dir, db_path, log_fn=None):
         db.execute("PRAGMA journal_mode=WAL")
     except sqlite3.Error:
         pass  # a db that cannot switch mode still builds as before
-    db.execute("DROP TABLE IF EXISTS chunks")
-    db.execute("CREATE VIRTUAL TABLE chunks USING fts5("
+    # Build into chunks_new and swap atomically: the old drop-then-
+    # create left a window with no `chunks` table at all, so
+    # concurrent searches errored "no such table" mid-rebuild
+    # (2026-12-06 review, cycle 6). Readers see old OR new, never
+    # neither. Auto-commit mode so the swap is one explicit
+    # transaction.
+    db.isolation_level = None
+    db.execute("DROP TABLE IF EXISTS chunks_new")
+    db.execute("DROP TABLE IF EXISTS chunks_old")
+    db.execute("CREATE VIRTUAL TABLE chunks_new USING fts5("
                "book, path, idx, offset, text)")
+    db.execute("BEGIN")
     books, chunks, skipped = 0, 0, []
     for dirpath, dirnames, filenames in os.walk(corpus_dir):
         dirnames[:] = [d for d in dirnames if not d.startswith(".")]
@@ -146,13 +155,21 @@ def build_index(corpus_dir, db_path, log_fn=None):
                 continue
             pieces = chunk_text(text)
             for i, (off, piece) in enumerate(pieces):
-                db.execute("INSERT INTO chunks(book, path, idx, offset,"
-                           " text) VALUES (?, ?, ?, ?, ?)",
+                db.execute("INSERT INTO chunks_new(book, path, idx,"
+                           " offset, text) VALUES (?, ?, ?, ?, ?)",
                            (fn, full, i, off, piece))
             books += 1
             chunks += len(pieces)
             log(f"  indexed ({len(pieces)} chunks)")
-    db.commit()
+    # atomic swap: other connections see the old table right up to
+    # the commit, then the new one
+    had_old = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE name = 'chunks'").fetchone()
+    if had_old:
+        db.execute("ALTER TABLE chunks RENAME TO chunks_old")
+    db.execute("ALTER TABLE chunks_new RENAME TO chunks")
+    db.execute("COMMIT")
+    db.execute("DROP TABLE IF EXISTS chunks_old")
     db.close()
     return books, chunks, skipped
 
