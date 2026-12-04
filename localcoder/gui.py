@@ -64,6 +64,16 @@ SETTINGS_FIELDS = [
      "offline: no network; fetch: fetch_url only; open: unrestricted"),
     ("Network", "fetch_allowlist", "Fetch allowlist",
      "str", "comma-separated domains; blank = allow all (fetch mode)"),
+    ("GitHub", "github_repo", "GitHub repo",
+     "str", "'owner/name' the agent may clone per-run (Settings "
+     "→ network mode must not be offline); empty = git tools off"),
+    ("GitHub", "github_token", "GitHub token",
+     "str", "PAT with repo scope — stored IN PLAINTEXT in "
+     "~/.localcoder.json; the machine is the security boundary"),
+    ("GitHub", "github_author_name", "Git author name",
+     "str", "name on commits the agent makes"),
+    ("GitHub", "github_author_email", "Git author email",
+     "str", "email on commits the agent makes"),
     ("Library", "library_dir", "Library directory",
      "path", "folder of books/specs/examples to index"),
     ("Library", "library_db", "Library index DB",
@@ -448,6 +458,13 @@ class HarnessUI:
             self.log_line("WARNING: could not save ~/.localcoder.json "
                           "(unwritable?). Settings apply to this "
                           "session only.")
+        # v0.5: a stored token is a standing secret on disk — name it
+        # every time it is saved, so it is never silently forgotten.
+        if self.cfg.get("github_token"):
+            self.log_line("WARNING: a GitHub token is now stored IN "
+                          "PLAINTEXT in ~/.localcoder.json — treat "
+                          "this machine as the security boundary, "
+                          "and revoke the token when done with it.")
         self._refresh_toolbar()
         win.destroy()
         self.log_line("settings applied and saved (Settings dialog).")

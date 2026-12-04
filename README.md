@@ -80,7 +80,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 302-check regression battery: channel fixtures (clean, honest-fail,
+A 327-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -155,7 +155,7 @@ localcoder/
   library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
-tests/run_tests.py         302-check regression battery (headless)
+tests/run_tests.py         327-check regression battery (headless)
 .github/workflows/tests.yml CI: the battery on ubuntu + macOS runners
 ```
 
@@ -166,7 +166,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.25 (review cycle: malformed-call run-log audit fidelity; bad-setting naming; 302-check battery).
+its own project home. Version: v0.5.0 (GitHub integration: per-run clone, git tools, issues/PR reading; 327-check battery).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -436,6 +436,39 @@ v0.4.14 (Settings dialog + menubar):
   logs the clamp and still dies with the named phase-timeout message;
   each guard was mutation-tested (registry minus one key, handler
   rename, clamp-line removal — each a named FAIL).
+
+v0.5.0 (GitHub integration):
+- Eight new agent tools: git_clone, git_pull, git_status, git_diff,
+  git_commit, git_push, github_list_issues, github_read_issue. A
+  per-run clone into workspace/repo (isolated, disposable); the
+  artifact is resolved inside the clone when one exists. Issues AND
+  PRs are readable (PRs marked [PR]).
+- Doctrine fit: run_command's denylist STILL blocks raw `git clone/
+  pull/push` — all git egress goes through the named, audited tools,
+  exactly as all page egress goes through fetch_url. The tools are
+  offered only when github_repo is set AND the run is not offline
+  (offline means no network of any kind — never contradicted
+  silently). The issues API base is a CONSTANT (api.github.com) so an
+  allowlist mistake cannot redirect credentials.
+- Token handling: the PAT travels as a per-invocation git
+  http.extraheader — never written into the checkout's .git/config,
+  never in a tool result, never in a log line. It IS in the process
+  argv for the lifetime of a git call: on a single-user machine that
+  is the same trust boundary as ~/.localcoder.json, which the GUI
+  names (as plaintext) every time a token is saved. GitHub API calls
+  carry it as a Bearer header.
+- Audit: every push's result ("git PUSH — pushed workspace/repo ->
+  origin (owner/name)") is named in the run log, not only the
+  transcript — the operator sees exactly what left the machine.
+  New settings: github_repo, github_token, github_author_name,
+  github_author_email (Settings → GitHub section).
+- Battery: 327 checks (22 new in the v0500 fixture: clone/pull/
+  status/commit/push flows under a fake git CLI, re-clone and
+  clean-tree refusals, offline/no-repo/missing-git refusals, token
+  never in results, issues API against a fixture server including a
+  named HTTP 401, scripted agent run proving the push log line and
+  the repo artifact resolution, GUI wiring, denylist still blocks
+  raw git). Every gate mutation-tested.
 
 v0.4.25 (review cycle — 10 passes over v0.4.24, 2 fixes):
 - Ten review passes: baseline battery (296 green), AST lint (clean,

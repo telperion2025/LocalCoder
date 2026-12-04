@@ -450,6 +450,7 @@ def main():
     test_v0423_fixes(cfg)
     test_v0424_fixes(cfg)
     test_v0425_fixes(cfg)
+    test_v0500_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -3218,7 +3219,246 @@ def test_v0425_fixes(cfg):
           "discarded")
 
     # 3. version pin (newest fixture owns the exact pin)
-    check("v0425:version-bumped", h.APP_VERSION == "0.4.25",
+    check("v0425:version-at-least-0425",
+          tuple(int(x) for x in h.APP_VERSION.split(".")[:3]) >= (0, 4, 25),
+          h.APP_VERSION)
+
+
+def test_v0500_fixes(cfg):
+    """v0.5.0: GitHub integration. Eight agent tools (git_clone, pull,
+    status, diff, commit, push, github_list_issues, github_read_issue);
+    per-run clone into workspace/repo; token via per-invocation
+    http.extraheader (never in the checkout, never in a result); the
+    issues API pinned to a constant base; git tools offered only when
+    github_repo is set and the run is not offline; a push's result
+    named in the run log (an egress is never transcript-only); the
+    artifact resolved inside the clone. run_command's denylist still
+    blocks raw `git clone/push` — ALL git egress goes through these
+    named tools."""
+    print("v0.5.0 GitHub integration")
+    import stat
+    from localcoder import tools as T
+
+    # -- fake git CLI (patched like sandbox-exec; no git needed) ------
+    fake_dir = tempfile.mkdtemp(prefix="lcgit-")
+    fake = os.path.join(fake_dir, "git")
+    with open(fake, "w") as f:
+        f.write("""#!/bin/bash
+sub=""; expect=""
+for a in "$@"; do
+  if [ "$expect" = "1" ]; then expect=""; continue; fi
+  if [ "$a" = "-c" ]; then expect="1"; continue; fi
+  if [ "$a" = "--porcelain" ]; then sub="$sub|porc"; fi
+  if [ -z "${sub%%|*}" ]; then sub="$a${sub%%|*}"; fi
+done
+sub="${sub%%|*}"
+if [ "$sub" = "clone" ]; then
+  dest=""; for a in "$@"; do dest="$a"; done
+  mkdir -p "$dest/.git"; echo "Cloning"; exit 0
+fi
+if [ "$sub" = "status" ]; then echo "## main"; echo " M file.py"; exit 0
+fi
+if [ "$sub" = "commit" ]; then echo "[main abc123] m"; exit 0; fi
+if [ "$sub" = "push" ]; then echo "To github.com:o/n.git"; exit 0; fi
+exit 0
+""")
+    os.chmod(fake, stat.S_IRWXU)
+    real_find_git = T._find_git
+    T._find_git = lambda: fake
+    gcfg = dict(cfg, network_mode="fetch", github_repo="o/n",
+                github_token="v0500-SECRET", agent_tool_timeout_s=20)
+
+    # -- 1. git tool flows under the fake CLI ------------------------
+    ws = tempfile.mkdtemp(prefix="lcws-")
+    r = T.tool_execute(ws=ws, cfg=gcfg, name="git_clone", args={})
+    check("v0500:clone", "cloned" in r.lower()
+          and os.path.isdir(os.path.join(ws, "repo", ".git")), r[:120])
+    r = T.tool_execute(ws=ws, cfg=gcfg, name="git_clone", args={})
+    check("v0500:reclone-refused", r.startswith("ERROR:"), r[:100])
+    r = T.tool_execute(ws=ws, cfg=gcfg, name="git_status", args={})
+    check("v0500:status", "file.py" in r, r[:100])
+    r = T.tool_execute(ws=ws, cfg=gcfg, name="git_commit",
+                       args={"message": ""})
+    check("v0500:empty-message-refused", "non-empty" in r, r[:100])
+    r = T.tool_execute(ws=ws, cfg=gcfg, name="git_commit",
+                       args={"message": "fix"})
+    check("v0500:commit", "committed" in r.lower(), r[:100])
+    r = T.tool_execute(ws=ws, cfg=gcfg, name="git_push", args={})
+    check("v0500:push", "pushed" in r.lower(), r[:100])
+    check("v0500:token-never-in-results",
+          "v0500-SECRET" not in r, r)
+    r = T.tool_execute(ws=ws, cfg=gcfg, name="git_pull", args={})
+    check("v0500:pull", "pulled" in r.lower(), r[:100])
+
+    # -- 2. refusals are named, never silent ------------------------
+    r = T.tool_execute(ws=ws, cfg=dict(gcfg, network_mode="offline"),
+                       name="git_status", args={})
+    check("v0500:offline-refused", "offline" in r, r[:100])
+    r = T.tool_execute(ws=ws, cfg=dict(gcfg, github_repo=""),
+                       name="git_status", args={})
+    check("v0500:no-repo-refused", "no GitHub repo is configured" in r,
+          r[:100])
+    T._find_git = lambda: None
+    r = T.tool_execute(ws=ws, cfg=gcfg, name="git_status", args={})
+    check("v0500:missing-git-refused", "git is not installed" in r,
+          r[:100])
+    T._find_git = lambda: fake
+    ws2 = tempfile.mkdtemp(prefix="lcws-")
+    r = T.tool_execute(ws=ws2, cfg=gcfg, name="git_pull", args={})
+    check("v0500:pull-without-clone-refused", "git_clone first" in r,
+          r[:100])
+    check("v0500:tools-not-offered-offline",
+          not T.git_tools_on(dict(gcfg, network_mode="offline"))
+          and not T.git_tools_on(dict(gcfg, github_repo=""))
+          and T.git_tools_on(gcfg),
+          "git_tools_on gates repo+mode exactly")
+
+    # -- 3. issues API against a local fixture server ---------------
+    import http.server
+    import threading
+
+    class _IH(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            auth = self.headers.get("Authorization", "")
+            if "good-token" not in auth:
+                self.send_response(401)
+                body = b'{"message":"Bad credentials"}'
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers(); self.wfile.write(body)
+                return
+            if self.path.startswith("/repos/o/n/issues/7"):
+                if self.path.endswith("/comments"):
+                    body = json.dumps([{"user": {"login": "alice"},
+                                        "body": "fixes it"}]).encode()
+                else:
+                    body = json.dumps(
+                        {"number": 7, "state": "open", "title": "Bug: X",
+                         "user": {"login": "bob"}, "body": "steps",
+                         "comments": 1}).encode()
+            elif self.path.startswith("/repos/o/n/issues"):
+                body = json.dumps(
+                    [{"number": 7, "state": "open", "title": "Bug: X",
+                      "comments": 1},
+                     {"number": 9, "state": "open", "title": "PR: fix",
+                      "comments": 0, "pull_request": {}}]).encode()
+            else:
+                body = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+    isrv = http.server.HTTPServer(("127.0.0.1", 0), _IH)
+    iport = isrv.server_address[1]
+    threading.Thread(target=isrv.serve_forever, daemon=True).start()
+    real_base = T._GITHUB_API_BASE
+    T._GITHUB_API_BASE = f"http://127.0.0.1:{iport}"
+    try:
+        acfg = dict(gcfg, github_token="good-token")
+        r = T.tool_execute(ws=ws, cfg=acfg, name="github_list_issues",
+                           args={})
+        check("v0500:list-issues", "#7" in r and "[PR]" in r, r[:150])
+        r = T.tool_execute(ws=ws, cfg=acfg, name="github_read_issue",
+                           args={"number": 7})
+        check("v0500:read-issue", "Bug: X" in r and "alice: fixes it" in r,
+              r[:150])
+        r = T.tool_execute(ws=ws, cfg=acfg,
+                           name="github_list_issues",
+                           args={"state": "weird"})
+        check("v0500:bad-state-refused", "open, closed or all" in r,
+              r[:100])
+        r = T.tool_execute(ws=ws, cfg=acfg, name="github_read_issue",
+                           args={"number": "x"})
+        check("v0500:bad-number-refused", "integer" in r, r[:100])
+        r = T.tool_execute(ws=ws, cfg=dict(acfg, github_token="wrong"),
+                           name="github_list_issues", args={})
+        check("v0500:http-401-named", "HTTP 401" in r
+              and "good-token" not in r, r[:120])
+        r = T.tool_execute(ws=ws, cfg=dict(acfg, github_token=""),
+                           name="github_list_issues", args={})
+        check("v0500:no-token-named", "no GitHub token" in r, r[:100])
+    finally:
+        T._GITHUB_API_BASE = real_base
+        isrv.shutdown()
+
+    # -- 4. scripted agent run: push named in the RUN LOG -----------
+    #     (fake transport, both channels patched per house rules)
+    PROG = ("```python\nimport sys\n"
+            "if '--self-test' in sys.argv:\n"
+            "    print('PASS alpha')\n"
+            "    print('PASS=1 | FAIL=0')\n"
+            "print('done')\n```\n")
+    seq = [
+        {"content": "c", "tool_calls": [
+            {"id": "1", "function": {"name": "git_clone",
+                                     "arguments": "{}"}}]},
+        {"content": "c", "tool_calls": [
+            {"id": "2", "function": {"name": "write_file",
+             "arguments": json.dumps({
+                 "path": "repo/program.py",
+                 "content": "import sys\n"
+                            "if '--self-test' in sys.argv:\n"
+                            "    print('PASS alpha')\n"
+                            "    print('PASS=1 | FAIL=0')\n"
+                            "print('done')\n"})}}]},
+        {"content": "c", "tool_calls": [
+            {"id": "3", "function": {"name": "git_push",
+                                     "arguments": "{}"}}]},
+        {"content": PROG, "tool_calls": []},
+    ]
+    scfg = dict(gcfg, agent_mode=True, agent_max_tool_calls=8,
+                round_cap=1, runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+                context_window=8192, chat_timeout_s=30,
+                agent_phase_timeout_s=60)
+    rlogs = []
+    run = h.HarnessRun(scfg, "write program.py", "", rlogs.append,
+                       lambda: None)
+    it = iter(seq)
+    real_chat, real_ident = h.transport.chat, h.transport.check_identity
+
+    def fake_chat(c, messages, timeout_s, tools=None):
+        item = next(it, seq[-1])
+        return (item["content"],
+                {"prompt_tokens": 100, "completion_tokens": 30},
+                item["tool_calls"])
+    h.transport.chat = fake_chat
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "")
+    try:
+        run.run()
+    except Exception as exc:            # noqa: BLE001
+        check("v0500:scripted-run-no-crash", False,
+              f"run crashed: {type(exc).__name__}: {exc}")
+    finally:
+        h.transport.chat = real_chat
+        h.transport.check_identity = real_ident
+        T._find_git = real_find_git
+    j = "\n".join(rlogs)
+    check("v0500:scripted-run-no-crash", "RUN CLEAN" in j, j[-200:])
+    check("v0500:push-named-in-runlog", "git PUSH — pushed" in j,
+          "a push is an egress; its result must be in the operator log")
+    check("v0500:repo-artifact-resolution",
+          "repo/program.py (inside the per-run clone)" in j,
+          "with a clone present the artifact is resolved inside it")
+
+    # -- 5. GUI wiring (source checks; tkinter is CI-absent) --------
+    gsrc = " ".join(open(os.path.join(
+        ROOT, "localcoder", "gui.py")).read().split())
+    gsrc = " ".join(gsrc.replace('f"', "").replace('"', "").split())
+    check("v0500:gui-github-fields",
+          "github_repo" in gsrc and "github_token" in gsrc
+          and "a GitHub token is now stored IN PLAINTEXT" in gsrc,
+          "settings registry must carry the GitHub fields and the "
+          "save-time token warning")
+
+    # -- 6. run_command denylist still blocks raw git egress -------
+    check("v0500:denylist-still-blocks-git",
+          "git clone" in T._NET_DENYLIST and "git push" in T._NET_DENYLIST,
+          "git ops only via the named tools, ever")
+
+    # -- 7. version pin (newest fixture owns the exact pin) --------
+    check("v0500:version-bumped", h.APP_VERSION == "0.5.0",
           h.APP_VERSION)
 
 

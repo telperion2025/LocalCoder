@@ -1,11 +1,14 @@
 """Agent tools: bounded, loud, workspace-confined execution.
 Every tool failure is returned as ERROR: text the model can read;
 nothing raises, nothing hangs, nothing leaves the workspace."""
+import base64
 import difflib
+import json
 import os
 import shutil
 import subprocess
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -78,7 +81,91 @@ TOOLS_SPEC = [
             "k": {"type": "integer",
                   "description": "max passages, default 4"}},
             "required": ["query"]}}},
+    # --- GitHub integration (v0.5) ---
+    # Offered only when github_repo is configured and the run is not
+    # offline (the runner filters; see _git_tools_on). run_command's
+    # denylist keeps raw `git clone/push` blocked — ALL git egress goes
+    # through these named tools, exactly as all page egress goes
+    # through fetch_url.
+    {"type": "function", "function": {
+        "name": "git_clone",
+        "description": "Clone the configured GitHub repo into "
+                       "workspace/repo (per-run, isolated). Auth is "
+                       "attached by the harness; the token is never "
+                       "in the checkout. Refuses if repo/ already "
+                       "exists. First git step of any repo task.",
+        "parameters": {"type": "object", "properties": {},
+                       "required": []}}},
+    {"type": "function", "function": {
+        "name": "git_pull",
+        "description": "Pull the remote for workspace/repo "
+                       "(git pull --ff-only). Named error if the "
+                       "repo was not cloned first.",
+        "parameters": {"type": "object", "properties": {},
+                       "required": []}}},
+    {"type": "function", "function": {
+        "name": "git_status",
+        "description": "Show branch and changed files in "
+                       "workspace/repo (porcelain status). Use before "
+                       "every commit.",
+        "parameters": {"type": "object", "properties": {},
+                       "required": []}}},
+    {"type": "function", "function": {
+        "name": "git_diff",
+        "description": "Show the working-tree diff (staged and "
+                       "unstaged) of workspace/repo, clipped.",
+        "parameters": {"type": "object", "properties": {},
+                       "required": []}}},
+    {"type": "function", "function": {
+        "name": "git_commit",
+        "description": "Stage all changes (git add -A) and commit "
+                       "them with the given message.",
+        "parameters": {"type": "object", "properties": {
+            "message": {"type": "string",
+                         "description": "commit message, non-empty"}},
+                       "required": ["message"]}}},
+    {"type": "function", "function": {
+        "name": "git_push",
+        "description": "Push the current branch of workspace/repo to "
+                       "origin (git push origin HEAD). Every push is "
+                       "named in the run log — the operator sees "
+                       "exactly what left the machine.",
+        "parameters": {"type": "object", "properties": {},
+                       "required": []}}},
+    {"type": "function", "function": {
+        "name": "github_list_issues",
+        "description": "List issues (and PRs, marked [PR]) of the "
+                       "configured repo: number, state, title, "
+                       "comment count.",
+        "parameters": {"type": "object", "properties": {
+            "state": {"type": "string",
+                      "description": "'open' (default), 'closed', or "
+                                     "'all'"},
+            "limit": {"type": "integer",
+                      "description": "max issues, default 20"}},
+                       "required": []}}},
+    {"type": "function", "function": {
+        "name": "github_read_issue",
+        "description": "Read one issue or PR of the configured repo: "
+                       "title, body and all comments, clipped. PRs "
+                       "are readable by number too.",
+        "parameters": {"type": "object", "properties": {
+            "number": {"type": "integer"}},
+                       "required": ["number"]}}},
 ]
+
+_GIT_TOOL_NAMES = frozenset(
+    ["git_clone", "git_pull", "git_status", "git_diff", "git_commit",
+     "git_push", "github_list_issues", "github_read_issue"])
+
+
+def git_tools_on(cfg):
+    """True when the GitHub tools are offered for this run: a repo is
+    configured and the network policy is not offline. Offline means
+    NO network of any kind — the operator said so; we never contradict
+    it silently by offering an authenticated egress anyway."""
+    return bool(cfg.get("github_repo")) \
+        and cfg.get("network_mode", "offline") != "offline"
 
 # Substring denylist for run_command when network_mode is not "open".
 # Honest limitation: it is a word list, not an OS-level sandbox — a
@@ -139,6 +226,104 @@ def _domain_allowed(url, allowlist):
     return any(host == d or host.endswith("." + d) for d in domains)
 
 _TOOL_OUTPUT_CHARS = 4000
+
+
+# --------------------------------------------------------------------------
+# GitHub integration (v0.5)
+# --------------------------------------------------------------------------
+
+# The issues/PR read API base. A CONSTANT, not a config: the egress
+# destination for authenticated API calls is fixed (api.github.com) so
+# an allowlist mistake cannot redirect credentials anywhere else.
+# Tests patch this to point at a local fixture server.
+_GITHUB_API_BASE = "https://api.github.com"
+
+# The per-run clone destination inside the workspace.
+_REPO_DIRNAME = "repo"
+
+
+def _find_git():
+    """The git CLI, if present. Tests patch this (the battery must not
+    depend on a git install) exactly as they patch sandbox-exec."""
+    return shutil.which("git")
+
+
+def _git(cfg, args, timeout_s, cwd):
+    """Run one git invocation. Returns (code, out, timed_out) or None
+    when git is missing (the CALLER names the refusal — never a silent
+    downgrade). The token travels as a per-invocation http.extraheader:
+    it is never written into the checkout's .git/config, never in any
+    file, and (because tool results are clipped strings of git's own
+    stdout) never in a transcript. It IS in this process's argv for
+    the lifetime of the call — on a single-user machine that is the
+    same trust boundary as ~/.localcoder.json itself."""
+    binary = _find_git()
+    if not binary:
+        return None
+    cmd = [binary, "-c", "credential.helper="]
+    token = cfg.get("github_token", "")
+    if token:
+        basic = base64.b64encode(
+            (f"x-access-token:{token}").encode("utf-8")).decode("ascii")
+        cmd += ["-c",
+                "http.https://github.com/.extraheader="
+                f"AUTHORIZATION: basic {basic}"]
+    cmd += ["-c",
+            f"user.name={cfg.get('github_author_name', 'LocalCoder')}",
+            "-c", "user.email="
+           f"{cfg.get('github_author_email', 'localcoder@localhost')}"]
+    cmd += args
+    return _run(cmd, timeout_s, cwd=cwd)
+
+
+def _github_api(cfg, path, timeout_s=20):
+    """GET one api.github.com endpoint. Returns (json_or_None, err).
+    Named errors only; the token never appears in an error string."""
+    token = cfg.get("github_token", "")
+    if not token:
+        return None, ("no GitHub token is configured (Settings → "
+                      "GitHub token) — the API cannot authenticate.")
+    url = _GITHUB_API_BASE + path
+    req = urllib.request.Request(
+        url, headers={"Authorization": f"Bearer {token}",
+                     "Accept": "application/vnd.github+json",
+                     "User-Agent": "LocalCoder/0.5",
+                     "X-GitHub-Api-Version": "2022-11-28"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            body = resp.read(262144).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = exc.read(500).decode("utf-8", errors="replace")
+        except Exception:                # noqa: BLE001 — name it raw
+            detail = ""
+        return None, (f"GitHub API HTTP {exc.code}: {detail[:200]} "
+                      f"({path})")
+    except Exception as exc:             # noqa: BLE001 — named, bounded
+        return None, f"cannot reach GitHub API: {exc}"
+    try:
+        return json.loads(body) if body else {}, None
+    except ValueError:
+        return None, f"GitHub API returned non-JSON payload ({path})"
+
+
+def _git_gate(cfg, name):
+    """The shared refusal for git/github tools used out of policy.
+    Returns None when the tool may run, or an ERROR string."""
+    if not cfg.get("github_repo"):
+        return ("ERROR: no GitHub repo is configured (Settings → "
+                "GitHub repo, 'owner/name') — git tools are off.")
+    if cfg.get("network_mode", "offline") == "offline":
+        return ("ERROR: this run is offline — git and GitHub tools "
+                "are not available. Ask the operator to switch to "
+                "fetch or open network mode.")
+    if name != "github_list_issues" and name != "github_read_issue" \
+            and name != "git_clone" and not _find_git():
+        return ("ERROR: git is not installed on this machine — "
+                "refusing to pretend (no silent downgrade). Install "
+                "git or ask the operator to work without it.")
+    return None
+
 
 
 def _clip(text, limit=_TOOL_OUTPUT_CHARS):
@@ -413,6 +598,158 @@ def tool_execute(*, ws, cfg, name, args):
             head = f"exit={code}" + (" — TIMED OUT after "
                                     f"{timeout}s" if timed_out else "")
             return _clip(head + "\n" + (out or "(no output)"))
+        if name in _GIT_TOOL_NAMES:
+            gate = _git_gate(cfg, name)
+            if gate is not None:
+                return gate
+            repo_dir = os.path.join(ws, _REPO_DIRNAME)
+            gh = cfg.get("github_repo", "").strip().strip("/")
+            timeout = max(5, min(int(cfg["agent_tool_timeout_s"]), 120))
+            if name == "git_clone":
+                if os.path.exists(repo_dir) and os.listdir(repo_dir):
+                    return ("ERROR: workspace/repo already exists and "
+                            "is not empty — a run clones once. Use "
+                            "git_pull to refresh it.")
+                url = f"https://github.com/{gh}.git"
+                code, out, timed_out = _git(
+                    cfg, ["clone", "--depth=50", url, repo_dir],
+                    timeout, cwd=ws)
+                if code is None:
+                    return ("ERROR: git is not installed on this "
+                            "machine — refusing to pretend (no "
+                            "silent downgrade).")
+                if timed_out or code != 0:
+                    return _clip(f"ERROR: git clone failed "
+                                 f"(exit={code}"
+                                 + (", timed out" if timed_out else "")
+                                 + f"): {out.strip()[-400:]}")
+                return _clip(f"cloned {gh} into workspace/repo\n"
+                             + out.strip()[-500:])
+            if name == "github_list_issues" or \
+                    name == "github_read_issue":
+                if not cfg.get("github_token"):
+                    return ("ERROR: no GitHub token is configured "
+                            "(Settings → GitHub token) — the API "
+                            "cannot authenticate.")
+                if name == "github_list_issues":
+                    state = args.get("state") or "open"
+                    if state not in ("open", "closed", "all"):
+                        return (f"ERROR: state must be open, closed "
+                                f"or all, got {state!r}.")
+                    limit = max(1, min(int(args.get("limit") or 20), 50))
+                    data, err = _github_api(
+                        cfg, f"/repos/{gh}/issues?state={state}"
+                             f"&per_page={limit}")
+                    if err is not None:
+                        return f"ERROR: {err}"
+                    lines = []
+                    for it in (data if isinstance(data, list) else []):
+                        if not isinstance(it, dict):
+                            continue
+                        is_pr = "pull_request" in it
+                        lines.append(
+                            f"#{it.get('number')} [{it.get('state')}]"
+                            + (" [PR]" if is_pr else "")
+                            + f" {it.get('title', '')} "
+                              f"({it.get('comments', 0)} comments)")
+                    if not lines:
+                        return f"no {state} issues in {gh}."
+                    return _clip(f"{gh} {state} issues:\n"
+                                 + "\n".join(lines))
+                num = args.get("number")
+                try:
+                    num = int(num)
+                except (TypeError, ValueError):
+                    return (f"ERROR: number must be an integer, got "
+                            f"{num!r}.")
+                data, err = _github_api(cfg, f"/repos/{gh}/issues/{num}")
+                if err is not None:
+                    return f"ERROR: {err}"
+                if not isinstance(data, dict) or not data:
+                    return (f"ERROR: issue #{num} not found in "
+                            f"{gh} (or the API answer was unusable).")
+                body = (f"#{num} [{data.get('state')}] "
+                        + ("[PR] " if "pull_request" in data else "")
+                        + f"{data.get('title', '')}\n"
+                        f"by {data.get('user', {}).get('login', '?')}\n"
+                        "--- body ---\n"
+                        f"{data.get('body') or '(no body)'}")
+                if data.get("comments"):
+                    comments, cerr = _github_api(
+                        cfg, f"/repos/{gh}/issues/{num}/comments")
+                    if cerr is None and isinstance(comments, list):
+                        body += "\n--- comments ---\n" + "\n".join(
+                            f"{c.get('user', {}).get('login', '?')}: "
+                            f"{c.get('body') or ''}"
+                            for c in comments if isinstance(c, dict))
+                    elif cerr is not None:
+                        body += (f"\n(comments could not be fetched: "
+                                 f"{cerr})")
+                return _clip(body)
+            # everything below needs the clone to exist
+            if not os.path.isdir(os.path.join(repo_dir, ".git")):
+                return ("ERROR: workspace/repo is not a clone — call "
+                        "git_clone first (per-run clone into "
+                        "workspace/repo).")
+            if name == "git_pull":
+                code, out, timed_out = _git(
+                    cfg, ["pull", "--ff-only"], timeout, cwd=repo_dir)
+                if timed_out or code != 0:
+                    return _clip(f"ERROR: git pull failed (exit={code}"
+                                 + (", timed out" if timed_out else "")
+                                 + f"): {out.strip()[-400:]}")
+                return _clip("pulled workspace/repo (ff-only)\n"
+                             + out.strip()[-500:])
+            if name == "git_status":
+                code, out, _t = _git(cfg, ["status", "--porcelain",
+                                           "-b"], timeout, cwd=repo_dir)
+                if code != 0:
+                    return _clip(f"ERROR: git status failed "
+                                 f"(exit={code}): {out.strip()[-300:]}")
+                return _clip(out.strip() or "(clean tree)")
+            if name == "git_diff":
+                code, out, _t = _git(cfg, ["diff", "HEAD"], timeout,
+                                     cwd=repo_dir)
+                if code != 0:
+                    return _clip(f"ERROR: git diff failed "
+                                 f"(exit={code}): {out.strip()[-300:]}")
+                return _clip(out.strip() or "(no working-tree changes)")
+            if name == "git_commit":
+                message = args.get("message")
+                if not message or not str(message).strip():
+                    return ("ERROR: commit message must be non-empty "
+                           f"(got {message!r}).")
+                pre_code, pre_out, _t = _git(
+                    cfg, ["status", "--porcelain"], timeout,
+                    cwd=repo_dir)
+                if pre_code is None or pre_code != 0:
+                    return ("ERROR: git status failed before commit — "
+                            "cannot verify there is anything to "
+                            "commit. See the run log.")
+                if pre_out.strip() == "":
+                    return ("ERROR: nothing to commit — the tree is "
+                            "clean. Write or edit files first.")
+                code, out, _t = _git(cfg, ["add", "-A"], timeout,
+                                     cwd=repo_dir)
+                code2, out2, _t = _git(
+                    cfg, ["commit", "-m", str(message)], timeout,
+                    cwd=repo_dir)
+                if code != 0 or code2 != 0:
+                    return _clip(f"ERROR: git commit failed "
+                                 f"(add exit={code}, commit "
+                                 f"exit={code2}): "
+                                 f"{(out2 or out).strip()[-400:]}")
+                return _clip(f"committed: {out2.strip()[-500:]}")
+            if name == "git_push":
+                code, out, timed_out = _git(
+                    cfg, ["push", "origin", "HEAD"], timeout,
+                    cwd=repo_dir)
+                if timed_out or code != 0:
+                    return _clip(f"ERROR: git push failed (exit={code}"
+                                 + (", timed out" if timed_out else "")
+                                 + f"): {out.strip()[-400:]}")
+                return _clip(f"pushed workspace/repo -> origin "
+                             f"({gh})\n" + out.strip()[-500:])
         return f"ERROR: unknown tool '{name}'"
     except Exception as exc:
         return f"ERROR: {type(exc).__name__}: {exc}"

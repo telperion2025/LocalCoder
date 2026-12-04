@@ -31,7 +31,8 @@ from .channels import channel_lint, channel_selftest
 from .library import index_ok
 from .prompts import build_messages, extract_code_block
 from .tools import (TOOLS_SPEC, tool_execute,
-                   _sandbox_preflight)
+                   _sandbox_preflight, git_tools_on,
+                   _GIT_TOOL_NAMES)
 
 class HarnessRun(threading.Thread):
     def __init__(self, cfg, brief, docs, log_fn, done_fn):
@@ -227,11 +228,18 @@ class HarnessRun(threading.Thread):
         # when a usable index exists.
         mode = cfg.get("network_mode", "offline")
         has_library = index_ok(cfg.get("library_db", ""))
+        # v0.5: the GitHub tools appear only when a repo is configured
+        # and the run is not offline — same named-capability doctrine
+        # as fetch_url and search_library (never a silent offer).
+        git_on = git_tools_on(cfg)
         offered_tools = [t for t in TOOLS_SPEC
                          if (mode != "offline"
                              or t["function"]["name"] != "fetch_url")
                          and (has_library
-                              or t["function"]["name"] != "search_library")]
+                              or t["function"]["name"] != "search_library")
+                         and (git_on
+                              or t["function"]["name"]
+                              not in _GIT_TOOL_NAMES)]
         if has_library:
             self.log(f"library index active: {cfg['library_db']}")
         while True:
@@ -455,6 +463,15 @@ class HarnessRun(threading.Thread):
                                 "filesystem). The call cannot be "
                                 "killed safely; aborting the phase.")
                             return None
+                        elif fname == "git_push" \
+                                and not result.startswith("ERROR"):
+                            # v0.5: a push is an egress — its result
+                            # (branch, remote) is named in the run log,
+                            # not only the model transcript. The
+                            # operator sees exactly what left the
+                            # machine, even without opening the JSON.
+                            self.log("  git PUSH — "
+                                     + result.splitlines()[0])
                     transcript.append({"role": "tool",
                                        "tool_call_id": cid,
                                        "content": result})
@@ -628,7 +645,16 @@ class HarnessRun(threading.Thread):
                              f"could not be saved: {exc}")
                 self._persist_transcript(round_no, _transcript)
                 last_prompt = getattr(self, "_phase_peak", 0)
+                # v0.5 (GitHub integration): when the agent cloned a
+                # repo this round, the artifact lives INSIDE it —
+                # repo/<target>, not the bare workspace. Named in the
+                # log so the operator sees where the verdict came from.
                 prog = os.path.join(self.ws_dir, self.target)
+                if os.path.isdir(os.path.join(self.ws_dir, "repo",
+                                              ".git")):
+                    prog = os.path.join(self.ws_dir, "repo", self.target)
+                    self.log(f"artifact target: repo/{self.target} "
+                             "(inside the per-run clone)")
                 if os.path.exists(prog):
                     # v0.4.22: a non-UTF-8 artifact (bytes written via
                     # a run_command heredoc) or a DIRECTORY sitting at

@@ -4,7 +4,7 @@ import os
 import sys
 
 APP_NAME = "LocalCoder"
-APP_VERSION = "0.4.25"
+APP_VERSION = "0.5.0"
 
 # --------------------------------------------------------------------------
 # Config
@@ -53,6 +53,16 @@ DEFAULT_CONFIG = {
     "context_window": 8192,            # assumed KV window; match an external server's --ctx-size
     "ctx_compress_fraction": 0.6,     # compress feedback once a prompt passes this fraction of the window
     "ctx_keep_feedback": 2,           # newest feedback items kept when compression fires
+    # --- GitHub integration (v0.5) ---
+    # "owner/name" of the repo the agent may clone per-run (empty =
+    # git/github tools are not offered at all — no silent capability).
+    "github_repo": "",
+    # A PAT with repo scope. Stored IN PLAINTEXT in ~/.localcoder.json
+    # — the GUI names this when it saves one; treat the machine as the
+    # security boundary (same doctrine as the api_key field).
+    "github_token": "",
+    "github_author_name": "LocalCoder",
+    "github_author_email": "localcoder@localhost",
 }
 
 
