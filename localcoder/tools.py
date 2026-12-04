@@ -175,6 +175,15 @@ def _sandbox_profile(ws, network_mode):
     user has already accepted unrestricted network). Apple deprecates
     sandbox-exec but it still enforces on current macOS; the README
     says so honestly."""
+    # v0.4.22: quoting guard. SBPL double-quoted strings have no
+    # escape syntax; a workspace path containing a double quote or a
+    # newline would close the string early and splice attacker text
+    # into the profile. The harness creates ws itself so this should
+    # be impossible, but impossible is a claim to verify, not assume.
+    if '"' in ws or "\n" in ws or "\r" in ws:
+        raise ValueError(
+            "workspace path contains a quote or newline the SBPL "
+            "profile cannot quote safely: " + repr(ws))
     # v0.4.20: BARE string arguments. macOS 26's sandbox-exec rejects
     # the old (subpath (string "...")) wrapper with "string-set!:
     # argument 3 must be: character" — Zeus bisect 2026-12-04 proved
@@ -197,8 +206,11 @@ def _sandbox_preflight(ws, cfg):
     binary = _find_sandbox_exec()
     if not binary:
         return False, "sandbox-exec not found"
-    profile = _sandbox_profile(os.path.abspath(ws),
-                               cfg.get("network_mode", "offline"))
+    try:
+        profile = _sandbox_profile(os.path.abspath(ws),
+                                   cfg.get("network_mode", "offline"))
+    except ValueError as exc:
+        return False, str(exc)
     pf = tempfile.NamedTemporaryFile("w", suffix=".sbpl",
                                      delete=False)
     try:
@@ -251,6 +263,12 @@ def tool_execute(*, ws, cfg, name, args):
     swapped-argument bug is an interpreter error, not a silent one
     (the twice-made fixture mistake of 2026-12). Never raises; failures
     are returned as ERROR: text so the model can read and react."""
+    # v0.4.22: the runner validates args before calling, but a public
+    # function that promises never to raise must not silently accept a
+    # malformed call shape from any other caller.
+    if not isinstance(args, dict):
+        return ("ERROR: tool arguments must be a JSON object, got "
+                f"{type(args).__name__}: {str(args)[:80]!r}")
     try:
         if name == "search_library":
             db = cfg.get("library_db", "")

@@ -14,8 +14,14 @@ import threading
 _TARGET_FILE_RE = re.compile(r"\b([A-Za-z0-9_\-]+\.py)\b")
 
 
+_URL_RE = re.compile(r"https?://\S+", re.I)
+
+
 def _target_file(brief):
-    m = _TARGET_FILE_RE.search(brief or "")
+    # v0.4.22: strip URLs first — a link like
+    # https://x.com/doc.py would otherwise hijack the artifact target
+    # (a URL's .py is a path segment, not a brief's artifact name).
+    m = _TARGET_FILE_RE.search(_URL_RE.sub(" ", brief or ""))
     return m.group(1) if m else "program.py"
 
 import time
@@ -334,7 +340,13 @@ class HarnessRun(threading.Thread):
                         calls += 1
                         continue
                     cid = tc.get("id") or f"malformed-{calls}"
-                    fn = (tc.get("function") or {})
+                    fn = tc.get("function")
+                    if not isinstance(fn, dict):
+                        # v0.4.22: a server can return "function" as a
+                        # string; .get on it would raise AttributeError
+                        # and kill the phase. Named error instead
+                        # (the v0.4.3 malformed-call doctrine).
+                        fn = {}
                     fname = fn.get("name")
                     raw_args = fn.get("arguments")
                     if isinstance(raw_args, dict):
@@ -347,6 +359,11 @@ class HarnessRun(threading.Thread):
                             result = (f"ERROR: malformed tool "
                                       f"arguments: {exc}")
                     if not fname:
+                        # v0.4.22: malformed calls were silent in the
+                        # run log (the named error went only to the
+                        # model); log them for audit fidelity.
+                        self.log("  tool: MALFORMED call — missing "
+                                 "function name; named error returned.")
                         result = ("ERROR: tool call is missing its "
                                   "function name; call a tool from the "
                                   "offered list by name.")
@@ -551,8 +568,27 @@ class HarnessRun(threading.Thread):
                 last_prompt = getattr(self, "_phase_peak", 0)
                 prog = os.path.join(self.ws_dir, self.target)
                 if os.path.exists(prog):
-                    with open(prog, "r", encoding="utf-8") as f:
-                        code = f.read()
+                    # v0.4.22: a non-UTF-8 artifact (bytes written via
+                    # a run_command heredoc) or a DIRECTORY sitting at
+                    # the target path used to raise and kill the run
+                    # as a bare HARNESS ERROR. Name it so the model
+                    # can rewrite the file.
+                    try:
+                        with open(prog, "r", encoding="utf-8") as f:
+                            code = f.read()
+                    except (UnicodeDecodeError, OSError) as exc:
+                        self.log(
+                            f"EXTRACTION FAIL (agent): {self.target} "
+                            f"cannot be read as UTF-8 text "
+                            f"({type(exc).__name__}: {exc}). Write the "
+                            "program again with write_file.")
+                        errors = [
+                            f"Your workspace file {self.target} could "
+                            f"not be read as UTF-8 text ({type(exc).__name__}: "
+                            f"{exc}). It may contain non-UTF-8 bytes or "
+                            "be a directory. Use write_file to rewrite "
+                            f"{self.target} as plain UTF-8 Python."]
+                        continue
                     # Silent stale-artifact guard (2026-12-05 review,
                     # cycle 1): if the model finished the round without
                     # touching program.py, the harness used to re-verify

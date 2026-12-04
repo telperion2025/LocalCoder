@@ -81,7 +81,20 @@ def chat(cfg, messages, timeout_s, tools=None):
         payload["tool_choice"] = "auto"
     resp = http_json("POST", url, payload, cfg.get("api_key", ""),
                      timeout_s)
-    msg = resp["choices"][0]["message"]
+    # v0.4.22: a server that answers with an error payload (context
+    # overflow, model overloaded, bad request) must have its message
+    # NAMED, not turned into a bare KeyError: 'choices' the operator
+    # cannot act on.
+    choices = resp.get("choices")
+    if not choices:
+        err = resp.get("error")
+        detail = (err.get("message") if isinstance(err, dict) else err)
+        raise RuntimeError("model server returned no choices: "
+                           + str(detail or resp)[:200])
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    msg = first.get("message") or {}
+    if not isinstance(msg, dict):
+        msg = {}
     # Malformed/absent usage must not crash callers (2026-12-03 review,
     # cycle 4) — and neither must a usage that is a list/str, nor token
     # counts that arrive as strings: the runner compares them with int

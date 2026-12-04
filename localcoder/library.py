@@ -195,6 +195,13 @@ def search_library(db_path, query, k=4):
     q = _fts_query(query)
     if not q:
         return "ERROR: empty search query."
+    # v0.4.22: the model may pass k as a string or other junk; the
+    # named error must say so, not "invalid literal for int()".
+    try:
+        k = max(1, int(k))
+    except (TypeError, ValueError):
+        return (f"ERROR: k must be a whole number, got {k!r}. "
+                "Call search_library again with k as an integer.")
     db = sqlite3.connect(db_path)
     try:
         rows = db.execute(

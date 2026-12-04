@@ -113,8 +113,9 @@ def channel_selftest(path, cfg):
     Returns (verdict, feedback_lines) where verdict is
     'clean' | 'fail' | 'crashed' | 'timeout'."""
     cmd = [cfg["python_bin"], path]
-    if cfg["self_test_arg"]:
-        cmd.append(cfg["self_test_arg"])
+    arg = cfg.get("self_test_arg")
+    if arg:
+        cmd.append(arg)
     cwd = os.path.dirname(os.path.abspath(path))
     code, output, timed_out = _run(cmd, cfg["self_test_timeout_s"], cwd=cwd)
 

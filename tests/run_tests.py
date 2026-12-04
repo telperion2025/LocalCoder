@@ -446,6 +446,7 @@ def main():
     test_v0419_fixes(cfg)
     test_v0420_fixes(cfg)
     test_v0421_fixes(cfg)
+    test_v0422_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -2802,8 +2803,153 @@ def test_v0421_fixes(cfg):
           "stacked briefs" not in chr(10).join(logs2),
           [l for l in logs2 if "stacked" in l][-1:])
 
-    # 6. version pin (newest fixture owns the exact pin)
-    check("v0421:version-bumped", h.APP_VERSION == "0.4.21",
+    # 6. version floor (the newest fixture owns the exact pin)
+    check("v0421:version-at-least-0421",
+          tuple(int(x) for x in h.APP_VERSION.split(".")[:3])
+          >= (0, 4, 21), h.APP_VERSION)
+
+
+
+
+def test_v0422_fixes(cfg):
+    """v0.4.22 hardening cycle (10-pass review, 2026-12-04): every fix
+    found by edge-testing is locked here. Each was a real crash or a
+    mis-named failure found by adversarial input, not by inspection."""
+    print("v0.4.22 hardening cycle")
+    from localcoder import channels, tools, transport, library
+
+    # 1. _target_file ignores .py inside URLs
+    check("v0422:target-ignores-urls",
+          h.runner._target_file("see https://x.com/doc.py page")
+          == "program.py"
+          and h.runner._target_file(
+              "fetch https://raw.io/lib.py then write tools.py")
+          == "tools.py",
+          h.runner._target_file("see https://x.com/doc.py page"))
+
+    # 2. channel_selftest survives a cfg without self_test_arg
+    d = tempfile.mkdtemp(prefix="lcst22-")
+    p = os.path.join(d, "t.py")
+    with open(p, "w") as f:
+        f.write("print('x')\n")
+    bare = dict(python_bin=cfg["python_bin"],
+                self_test_timeout_s=10)
+    verdict, _lines = channels.channel_selftest(p, bare)
+    check("v0422:selftest-no-arg-key", verdict == "crashed", verdict)
+
+    # 3. _sandbox_profile refuses unquotable paths; preflight names it
+    bad = tempfile.mkdtemp(prefix='ba"d')
+    try:
+        tools._sandbox_profile(bad, "offline")
+        check("v0422:profile-quote-guard", False, "no exception")
+    except ValueError as exc:
+        check("v0422:profile-quote-guard", "quote" in str(exc), str(exc))
+    orig_find = tools._find_sandbox_exec
+    tools._find_sandbox_exec = lambda: cfg["python_bin"]
+    try:
+        ok, why = tools._sandbox_preflight(
+            bad, dict(network_mode="offline"))
+    finally:
+        tools._find_sandbox_exec = orig_find
+    check("v0422:preflight-names-guard",
+          ok is False and "quote" in why, (ok, why))
+
+    # 4. tool_execute rejects non-dict args with a named error
+    r = tools.tool_execute(ws=d, cfg=dict(network_mode="offline"),
+                           name="list_files", args="not-a-dict")
+    check("v0422:tool-args-guard",
+          r.startswith("ERROR: tool arguments must be a JSON object"),
+          r[:60])
+
+    # 5. transport.chat names a server error payload
+    old_hj = transport.http_json
+    transport.http_json = lambda m, u, p, k, t: \
+        {"error": {"message": "context length exceeded"}}
+    try:
+        transport.chat(dict(endpoint="http://x/v1", model="m",
+                            max_tokens=10, temperature=0.2), [], 3)
+        check("v0422:server-error-named", False, "no exception")
+    except RuntimeError as exc:
+        check("v0422:server-error-named",
+              "no choices: context length exceeded" in str(exc), str(exc))
+    except Exception as exc:
+        # crash-proof under mutation: a bypassed guard surfaces as a
+        # bare TypeError/KeyError, which is itself the failure to name
+        check("v0422:server-error-named", False,
+              f"guard bypassed; crash: {type(exc).__name__}: {exc}")
+    transport.http_json = lambda m, u, p, k, t: {"choices": ["junk"]}
+    got = transport.chat(dict(endpoint="http://x/v1", model="m",
+                              max_tokens=10, temperature=0.2), [], 3)
+    check("v0422:nondict-choice-tolerated",
+          got == ("", {"prompt_tokens": 0, "completion_tokens": 0}, []),
+          got)
+    transport.http_json = old_hj
+
+    # 6. search_library names a junk k (with a built index)
+    d2 = tempfile.mkdtemp(prefix="lclib22-")
+    db = os.path.join(d2, "lib.db")
+    with open(os.path.join(d2, "book.txt"), "w") as f:
+        f.write("the quick brown fox jumps")
+    library.build_index(d2, db)
+    r = library.search_library(db, "fox", "many")
+    check("v0422:library-k-guard",
+          r.startswith("ERROR: k must be a whole number"), r[:60])
+
+    # 7. agent phase survives tool "function" given as a string and a
+    #    non-UTF-8 artifact at the target path
+    cfg2 = dict(cfg, agent_mode=True,
+                runs_dir=tempfile.mkdtemp(prefix="lcruns22-"),
+                agent_max_tool_calls=4, round_cap=2)
+    seq = [
+        {"content": "", "usage": {"prompt_tokens": 10,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t1", "type": "function",
+                         "function": "run_command"}]},
+        {"content": "done", "usage": {"prompt_tokens": 20,
+                                      "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+    def fake_chat(c, m, t_, tools=None):
+        if seq:
+            msg = seq.pop(0)
+            return (msg["content"], msg["usage"], msg["tool_calls"])
+        return ("done", {"prompt_tokens": 20, "completion_tokens": 2},
+                [])
+    orig_chat, orig_ident = h.transport.chat, h.transport.check_identity
+    h.transport.chat = fake_chat
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+    logs = []
+    try:
+        run = h.HarnessRun(
+            cfg2, "Write a function to palindrome.py. Self-test it.",
+            "", logs.append, lambda: None)
+        # pre-create the run dir + a non-UTF-8 artifact in ws: the
+        # real mk_run_dir also assigns self.run_dir, so the fake must
+        # too or transcript persistence crashes on None.
+        def fake_mk():
+            rd = os.path.join(cfg2["runs_dir"], "fake-run")
+            os.makedirs(os.path.join(rd, "ws"), exist_ok=True)
+            with open(os.path.join(rd, "ws", "palindrome.py"), "wb") as f:
+                f.write(b"\xff\xfe not utf8")
+            run.run_dir = rd
+            return rd
+        run.mk_run_dir = fake_mk
+        run.run()
+    finally:
+        h.transport.chat = orig_chat
+        h.transport.check_identity = orig_ident
+    joined = chr(10).join(logs)
+    check("v0422:function-string-named",
+          "MALFORMED call — missing function name" in joined
+          and "HARNESS ERROR" not in joined,
+          [l for l in logs if "MALFORMED" in l][-1:])
+    check("v0422:nonutf8-artifact-named",
+          "cannot be read as UTF-8" in joined
+          and "HARNESS ERROR" not in joined,
+          [l for l in logs if "UTF-8" in l][-1:])
+
+    # 8. version pin (newest fixture owns the exact pin)
+    check("v0422:version-bumped", h.APP_VERSION == "0.4.22",
           h.APP_VERSION)
 
 

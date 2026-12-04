@@ -80,7 +80,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 276-check regression battery: channel fixtures (clean, honest-fail,
+A 287-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -155,7 +155,7 @@ localcoder/
   library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
-tests/run_tests.py         276-check regression battery (headless)
+tests/run_tests.py         287-check regression battery (headless)
 .github/workflows/tests.yml CI: the battery on ubuntu + macOS runners
 ```
 
@@ -166,7 +166,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.21 (self-test command naming + stacked-brief warning).
+its own project home. Version: v0.4.22 (hardening cycle: 8 edge-case fixes, 287-check battery).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -436,6 +436,34 @@ v0.4.14 (Settings dialog + menubar):
   logs the clamp and still dies with the named phase-timeout message;
   each guard was mutation-tested (registry minus one key, handler
   rename, clamp-line removal — each a named FAIL).
+
+v0.4.22 (hardening cycle — 10-pass review, 8 fixes):
+- A ten-cycle review (compile/AST lint, then adversarial edge tests
+  per module) found eight real defects; every fix is locked by a
+  v0422 battery check and mutation-tested.
+- channels: a cfg without self_test_arg crashed channel_selftest
+  (KeyError). Fixed (cfg.get).
+- tools: SBPL has no string escapes — a workspace path containing
+  a quote or newline would splice text into the sandbox profile.
+  _sandbox_profile now refuses unquotable paths (ValueError) and
+  the preflight names the refusal; tool_execute rejects non-dict
+  arguments with a named error (it promised never to raise).
+- runner: _target_file ignored URLs — a link like
+  https://x.com/doc.py would hijack the artifact target (URLs are
+  now stripped before matching); a server returning a tool call's
+  "function" as a string killed the phase with AttributeError
+  (now a named malformed-call error, logged for audit fidelity);
+  a non-UTF-8 artifact or a directory at the target path killed
+  the run as a bare HARNESS ERROR (now a named EXTRACTION FAIL the
+  model can act on).
+- transport: a server error payload ({"error": ...} — context
+  overflow, overload) surfaced as a bare KeyError: 'choices'; now
+  "model server returned no choices: <the server's message>".
+- library: a junk k (string/None) surfaced as "invalid literal for
+  int()"; now "k must be a whole number".
+- Battery: 287 checks. The v0422 fixture covers all eight guards
+  plus crash-proofing under mutation (a bypassed guard is itself a
+  named FAIL, never a battery traceback).
 
 v0.4.21 (self-test command naming + stacked-brief warning):
 - Run 20261204-004645 (v0.4.20 live, agent_sandbox ON): the seatbelt
