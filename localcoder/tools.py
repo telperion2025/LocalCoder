@@ -5,6 +5,7 @@ import base64
 import difflib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -273,7 +274,17 @@ def _git(cfg, args, timeout_s, cwd):
             "-c", "user.email="
            f"{cfg.get('github_author_email', 'localcoder@localhost')}"]
     cmd += args
-    return _run(cmd, timeout_s, cwd=cwd)
+    code, out, timed_out = _run(cmd, timeout_s, cwd=cwd)
+    # v0.5.1 (defense in depth, 2026-12-05 review cycle 3): a broken
+    # or wrapper git that prints its own argv (the extraheader carries
+    # the token, base64'd) must not be able to leak it into a tool
+    # result, the transcript, or the run log. Real git never echoes
+    # argv, but "never" is a claim to verify, not assume — scrub both
+    # the raw token and its base64 form from git's output.
+    if out and token:
+        out = out.replace(token, "***") \
+                 .replace(basic, "***")
+    return code, out, timed_out
 
 
 def _github_api(cfg, path, timeout_s=20):
@@ -305,6 +316,33 @@ def _github_api(cfg, path, timeout_s=20):
         return json.loads(body) if body else {}, None
     except ValueError:
         return None, f"GitHub API returned non-JSON payload ({path})"
+
+
+def _normalize_repo(raw):
+    """v0.5.1 (2026-12-05 review, cycle 4): operators paste repo
+    references in every shape — 'owner/name', a full github.com URL,
+    a URL with '.git', a /tree/main path. The old strip("/") turned
+    those into garbage clone URLs (a NAMED git error, but a
+    preventable one). Accept any of the common shapes and return
+    'owner/name', or None when the string has no recognizable
+    owner/name pair."""
+    s = (raw or "").strip()
+    m = re.search(r"github\.com[/:]\s*([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+?)"
+                 r"(?:\.git)?(?=[/?#\s]|$)", s)
+    if m:
+        return f"{m.group(1)}/{m.group(2)}"
+    s = s.removeprefix("https://").removeprefix("http://") \
+         .removeprefix("git@github.com:").removeprefix("git://") \
+         .removeprefix("github.com/")
+    s = s.strip().strip("/")
+    if s.endswith(".git"):
+        s = s[:-4]
+    parts = [p for p in s.split("/") if p]
+    if len(parts) >= 2:
+        return f"{parts[0]}/{parts[1]}"
+    # A single word is not an owner/name pair — named error, never a
+    # guess at what the operator meant.
+    return None
 
 
 def _git_gate(cfg, name):
@@ -603,7 +641,11 @@ def tool_execute(*, ws, cfg, name, args):
             if gate is not None:
                 return gate
             repo_dir = os.path.join(ws, _REPO_DIRNAME)
-            gh = cfg.get("github_repo", "").strip().strip("/")
+            gh = _normalize_repo(cfg.get("github_repo", ""))
+            if not gh:
+                return ("ERROR: the github_repo setting does not name "
+                        "an owner/repo (expected 'owner/name' or a "
+                        "github.com URL). Fix it in Settings.")
             timeout = max(5, min(int(cfg["agent_tool_timeout_s"]), 120))
             if name == "git_clone":
                 if os.path.exists(repo_dir) and os.listdir(repo_dir):

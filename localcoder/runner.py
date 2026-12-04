@@ -691,6 +691,21 @@ class HarnessRun(threading.Thread):
                             "no edit reached the file this round.")
                 else:
                     code = extract_code_block(content)
+                    if code and os.path.isdir(os.path.join(
+                            self.ws_dir, "repo", ".git")):
+                        # v0.5.1 (2026-12-05 review, cycle 6): with a
+                        # clone present the artifact is graded at
+                        # repo/<target>; when the model wrote it
+                        # elsewhere and the reply carries a code block,
+                        # the block is graded — but that fact must be
+                        # NAMED, or the model believes its file was
+                        # verified where it never landed.
+                        self.log(
+                            f"NOTE: repo/{self.target} was not written; "
+                            "grading the code block from your final "
+                            "reply. Write the artifact to "
+                            f"repo/{self.target} so commit/push "
+                            "include it.")
                     if not code:
                         # v0.4.18: name what the agent DID write — the
                         # 20261203-224844 live run failed this twice

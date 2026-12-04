@@ -80,7 +80,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 327-check regression battery: channel fixtures (clean, honest-fail,
+A 335-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -155,7 +155,7 @@ localcoder/
   library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
-tests/run_tests.py         327-check regression battery (headless)
+tests/run_tests.py         335-check regression battery (headless)
 .github/workflows/tests.yml CI: the battery on ubuntu + macOS runners
 ```
 
@@ -166,7 +166,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.5.0 (GitHub integration: per-run clone, git tools, issues/PR reading; 327-check battery).
+its own project home. Version: v0.5.1 (GitHub integration + review cycle: token scrub, repo normalization; 335-check battery).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -436,6 +436,28 @@ v0.4.14 (Settings dialog + menubar):
   logs the clamp and still dies with the named phase-timeout message;
   each guard was mutation-tested (registry minus one key, handler
   rename, clamp-line removal — each a named FAIL).
+
+v0.5.1 (review cycle — 10 passes over v0.5.0, 3 fixes):
+- Ten passes: baseline battery (327 green), AST lint (clean), token-
+  leak security audit, git edge round 2, issues-API integration
+  (round trip, garbage payload, unreachable — all named), adversarial
+  agent runs (clone storm, wrong-place artifact), GUI/prompts review,
+  fixes, mutation verify.
+- Fix 1 (token scrub): a broken or wrapper git that echoes its own
+  argv could have leaked the extraheader token into a tool result
+  and the transcript. _git now scrubs the token and its base64 form
+  from git's output before returning it. Verified against a hostile
+  fake git that prints "$*".
+- Fix 2 (repo normalization): github_repo accepts 'owner/name', full
+  github.com URLs, '.git' suffixes, /tree/main paths, and
+  git@github.com: SSH forms; a string with no recognizable owner/name
+  pair is a named error, never a guess.
+- Fix 3 (reply-fallback named): with a clone present and the artifact
+  missing from repo/, the harness used to silently grade the reply's
+  pasted code block — the model believed its file was verified where
+  it never landed. Now named: "repo/<target> was not written;
+  grading the code block from your final reply."
+- Battery: 335 checks.
 
 v0.5.0 (GitHub integration):
 - Eight new agent tools: git_clone, git_pull, git_status, git_diff,

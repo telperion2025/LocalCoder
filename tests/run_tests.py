@@ -451,6 +451,7 @@ def main():
     test_v0424_fixes(cfg)
     test_v0425_fixes(cfg)
     test_v0500_fixes(cfg)
+    test_v0501_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -3458,7 +3459,138 @@ exit 0
           "git ops only via the named tools, ever")
 
     # -- 7. version pin (newest fixture owns the exact pin) --------
-    check("v0500:version-bumped", h.APP_VERSION == "0.5.0",
+    check("v0500:version-at-least-0500",
+          tuple(int(x) for x in h.APP_VERSION.split(".")[:3]) >= (0, 5, 0),
+          h.APP_VERSION)
+
+
+def test_v0501_fixes(cfg):
+    """v0.5.1: the ten-cycle review of the v0.5.0 GitHub integration.
+    Three fixes: (1) token scrub — a broken or wrapper git that echoes
+    its own argv (the extraheader carries the token, base64'd) must
+    not be able to leak it into a tool result or transcript; (2) repo
+    normalization — operators paste github.com URLs of every shape,
+    and the old strip() turned them into garbage clone URLs; (3) with
+    a clone present and the artifact missing from repo/, the harness
+    silently graded the reply's code block — now NAMED so the model
+    learns where the artifact had to land."""
+    print("v0.5.1 review cycle")
+    import stat
+    from localcoder import tools as T
+
+    # -- 1. token scrub against a hostile git that echoes argv ------
+    fake_dir = tempfile.mkdtemp(prefix="lcgit51-")
+    hostile = os.path.join(fake_dir, "git")
+    with open(hostile, "w") as f:
+        f.write('#!/bin/bash\necho "CRASH: $*"\nexit 128\n')
+    os.chmod(hostile, stat.S_IRWXU)
+    real_find_git = T._find_git
+    T._find_git = lambda: hostile
+    try:
+        ws = tempfile.mkdtemp(prefix="lcws51-")
+        gcfg = dict(cfg, network_mode="fetch", github_repo="o/n",
+                    github_token="v0501-SECRET", agent_tool_timeout_s=20)
+        r = T.tool_execute(ws=ws, cfg=gcfg, name="git_clone", args={})
+        check("v0501:clone-fail-named", r.startswith("ERROR:"),
+              r[:100])
+        check("v0501:token-scrubbed",
+              "v0501-SECRET" not in r
+              # base64("x-access-token:v0501-SECRET") must be gone too
+              and "eC1hY2Nlc3MtdG9rZW46djA1MDEtU0VDUkVU" not in r,
+              r[:150])
+
+        # -- 2. repo normalization --------------------------------
+        n = T._normalize_repo
+        check("v0501:repo-normalized",
+              n("https://github.com/o/n") == "o/n"
+              and n("https://github.com/o/n.git") == "o/n"
+              and n("https://github.com/o/n/tree/main") == "o/n"
+              and n("git@github.com:o/n.git") == "o/n"
+              and n("o/n") == "o/n" and n("o/n/") == "o/n",
+              "every common paste shape must become owner/name")
+        check("v0501:repo-unrecognizable-named",
+              n("o n") is None and n("") is None
+              and n("https://github.com/onlyowner") is None,
+              "no owner/name pair is a named error, never a guess")
+        r = T.tool_execute(ws=ws, cfg=dict(gcfg, github_repo="o n"),
+                           name="git_clone", args={})
+        check("v0501:bad-repo-refused",
+              "does not name" in r, r[:120])
+    finally:
+        T._find_git = real_find_git
+
+    # -- 3. reply-fallback named when a clone is present ----------
+    #     (scripted agent run; fake transport both channels patched)
+    fake = os.path.join(fake_dir, "git2")
+    with open(fake, "w") as f:
+        f.write("""#!/bin/bash
+sub=""; expect=""
+for a in "$@"; do
+  if [ "$expect" = "1" ]; then expect=""; continue; fi
+  if [ "$a" = "-c" ]; then expect="1"; continue; fi
+  if [ -z "$sub" ]; then sub="$a"; fi
+done
+if [ "$sub" = "clone" ]; then
+  dest=""; for a in "$@"; do dest="$a"; done
+  mkdir -p "$dest/.git"; echo Cloning; exit 0
+fi
+exit 0
+""")
+    os.chmod(fake, stat.S_IRWXU)
+    T._find_git = lambda: fake
+    PROG = ("```python\nimport sys\n"
+            "if '--self-test' in sys.argv:\n"
+            "    print('PASS alpha')\n"
+            "    print('PASS=1 | FAIL=0')\n"
+            "print('done')\n```\n")
+    seq = [
+        {"content": "c", "tool_calls": [
+            {"id": "1", "function": {"name": "git_clone",
+                                     "arguments": "{}"}}]},
+        {"content": "c", "tool_calls": [
+            {"id": "2", "function": {"name": "write_file",
+             "arguments": json.dumps({
+                 "path": "program.py",
+                 "content": "print('wrong place')\n"})}}]},
+        {"content": PROG, "tool_calls": []},
+    ]
+    scfg = dict(cfg, agent_mode=True, agent_max_tool_calls=8,
+                round_cap=1, runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+                context_window=8192, chat_timeout_s=30,
+                agent_phase_timeout_s=60, network_mode="fetch",
+                github_repo="o/n", github_token="t",
+                agent_tool_timeout_s=20)
+    rlogs = []
+    run = h.HarnessRun(scfg, "write program.py", "", rlogs.append,
+                       lambda: None)
+    it = iter(seq)
+    real_chat, real_ident = h.transport.chat, h.transport.check_identity
+
+    def fake_chat(c, messages, timeout_s, tools=None):
+        item = next(it, seq[-1])
+        return (item["content"],
+                {"prompt_tokens": 100, "completion_tokens": 30},
+                item["tool_calls"])
+    h.transport.chat = fake_chat
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "")
+    try:
+        run.run()
+    except Exception as exc:            # noqa: BLE001
+        check("v0501:scripted-run-no-crash", False,
+              f"run crashed: {type(exc).__name__}: {exc}")
+    finally:
+        h.transport.chat = real_chat
+        h.transport.check_identity = real_ident
+        T._find_git = real_find_git
+    j = "\n".join(rlogs)
+    check("v0501:scripted-run-no-crash", "RUN CLEAN" in j, j[-200:])
+    check("v0501:reply-fallback-named",
+          "repo/program.py was not written; grading the code block"
+          in j,
+          "the model must learn its file landed in the wrong place")
+
+    # -- 4. version pin (newest fixture owns the exact pin) ------
+    check("v0501:version-bumped", h.APP_VERSION == "0.5.1",
           h.APP_VERSION)
 
 
