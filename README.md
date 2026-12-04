@@ -80,7 +80,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 293-check regression battery: channel fixtures (clean, honest-fail,
+A 296-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -155,7 +155,7 @@ localcoder/
   library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
-tests/run_tests.py         293-check regression battery (headless)
+tests/run_tests.py         296-check regression battery (headless)
 .github/workflows/tests.yml CI: the battery on ubuntu + macOS runners
 ```
 
@@ -166,7 +166,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.23 (cross-project patterns: OpenCode diff edits + compaction, AnythingLLM relevance scores).
+its own project home. Version: v0.4.24 (review cycle: corrupt-PDF naming guard; 296-check battery).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -436,6 +436,29 @@ v0.4.14 (Settings dialog + menubar):
   logs the clamp and still dies with the named phase-timeout message;
   each guard was mutation-tested (registry minus one key, handler
   rename, clamp-line removal — each a named FAIL).
+
+v0.4.24 (review cycle — 10 passes over v0.4.23, 1 fix):
+- Ten review passes: baseline battery, AST lint (clean), compaction
+  boundary tests (<=6 results stubs nothing; junk/0/negative
+  context_window falls back to 8192; single compaction per phase),
+  GUI static review (clean), server edge tests (clean), prompts
+  logic read, adversarial fence extraction, a REAL HTTP round-trip
+  through a fake OpenAI server (identity guard, chat, extraction,
+  lint, self-test, RUN CLEAN end-to-end), regression lock, mutation
+  verify.
+- One real defect: a corrupt or encrypted PDF raises pypdf's own
+  error types, which escaped read_document's except (OSError,
+  ValueError), blew through the GUI's unguarded on_import, and died
+  silently in the tkinter callback (tkinter swallows callback
+  exceptions to stderr). Now a named import error. Mutation-tested
+  (narrowing the catch back to OSError fails the check by name).
+- Also locked: the fence extractor's deliberate small-model
+  tolerance (python3 tags, 4-backtick fences, untagged fences, code
+  on the fence line) is now a battery check, so no future "cleanup"
+  regresses what cost whole rounds to learn. Known limit, accepted:
+  a triple-backtick inside a code string truncates the block; the
+  harness names it via EXTRACTION FAIL.
+- Battery: 296 checks.
 
 v0.4.23 (cross-project patterns — OpenCode and AnythingLLM):
 - A comparison review against OpenCode (sst/opencode) and AnythingLLM

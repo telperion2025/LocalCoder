@@ -66,9 +66,17 @@ def read_document(path, char_budget):
             except ImportError:
                 return None, ("PDF import needs the pypdf package: "
                               "pip install pypdf (or convert to txt/htm)")
-            reader = PdfReader(path)
-            pages = [(p.extract_text() or "") for p in reader.pages]
-            text = "\n\n".join(pages)
+            try:
+                reader = PdfReader(path)
+                pages = [(p.extract_text() or "")
+                         for p in reader.pages]
+                text = "\n\n".join(pages)
+            except Exception as exc:
+                # v0.4.24: a corrupt/encrypted PDF raises pypdf's own
+                # error types (not OSError/ValueError); uncaught it
+                # escaped into the tkinter callback and died silently
+                # to stderr. Name it instead.
+                return None, f"cannot parse PDF {path}: {exc}"
         else:  # txt, md, csv, py, and anything text-like
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 text = f.read()

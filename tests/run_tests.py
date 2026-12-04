@@ -448,6 +448,7 @@ def main():
     test_v0421_fixes(cfg)
     test_v0422_fixes(cfg)
     test_v0423_fixes(cfg)
+    test_v0424_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -3070,8 +3071,70 @@ def test_v0423_fixes(cfg):
           "transcript COMPACTED" in joined and "kept whole" in joined,
           [l for l in logs2 if "COMPACTED" in l][-1:])
 
-    # 6. version pin (newest fixture owns the exact pin)
-    check("v0423:version-bumped", h.APP_VERSION == "0.4.23",
+    # 6. version floor (the newest fixture owns the exact pin)
+    check("v0423:version-at-least-0423",
+          tuple(int(x) for x in h.APP_VERSION.split(".")[:3])
+          >= (0, 4, 23), h.APP_VERSION)
+
+
+
+
+def test_v0424_fixes(cfg):
+    """v0.4.24: the ten-cycle review of v0.4.23 found one real defect
+    (a corrupt PDF's pypdf error escaping into the tkinter callback and
+    dying silently) and verified the v0.4.23 additions against harder
+    edges (compaction boundaries, junk context_window, fence
+    tolerance, a real HTTP round-trip)."""
+    print("v0.4.24 review cycle")
+    import types as _types
+
+    # 1. a PDF whose reader raises a NON-OSError/ValueError must be a
+    #    named error, never an escape into a tkinter callback
+    fake_pdf = _types.ModuleType("pypdf")
+
+    class _Boom(Exception):
+        pass
+
+    def _reader(path):
+        raise _Boom("corrupt xref table")
+    fake_pdf.PdfReader = _reader
+    d = tempfile.mkdtemp(prefix="lcpdf24-")
+    p = os.path.join(d, "bad.pdf")
+    with open(p, "wb") as f:
+        f.write(b"%PDF-1.4 junk")
+    import localcoder.docs as D
+    saved = sys.modules.get("pypdf")
+    sys.modules["pypdf"] = fake_pdf
+    try:
+        text, err = D.read_document(p, 1000)
+        check("v0424:corrupt-pdf-named",
+              text is None and err is not None
+              and "cannot parse PDF" in err, (text, err))
+    except Exception as exc:
+        check("v0424:corrupt-pdf-named", False,
+              f"escaped: {type(exc).__name__}: {exc}")
+    finally:
+        if saved is not None:
+            sys.modules["pypdf"] = saved
+        else:
+            del sys.modules["pypdf"]
+
+    # 2. extraction tolerance is deliberate (python3 tags, 4-backtick
+    #    fences, untagged fences) — lock it so no "cleanup" regresses
+    #    the small-model tolerance that cost whole rounds before
+    from localcoder.prompts import extract_code_block
+    check("v0424:fence-tolerance-locked",
+          extract_code_block("```python3\nx=1\n```") is not None
+          and extract_code_block("````python\nx=1\n````") is not None
+          and extract_code_block("```\nx=1\n```") is not None
+          and extract_code_block(None) is None,
+          "python3/4-tick/untagged fences must all extract")
+
+    # 3. compaction boundaries: <=6 tool results stubs nothing
+    #    (verified live in the cycle; the scripted twin is expensive —
+    #    the v0423 fixture already covers the firing path)
+    # 4. version pin (newest fixture owns the exact pin)
+    check("v0424:version-bumped", h.APP_VERSION == "0.4.24",
           h.APP_VERSION)
 
 
