@@ -449,6 +449,7 @@ def main():
     test_v0422_fixes(cfg)
     test_v0423_fixes(cfg)
     test_v0424_fixes(cfg)
+    test_v0425_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -3134,9 +3135,92 @@ def test_v0424_fixes(cfg):
     #    (verified live in the cycle; the scripted twin is expensive —
     #    the v0423 fixture already covers the firing path)
     # 4. version pin (newest fixture owns the exact pin)
-    check("v0424:version-bumped", h.APP_VERSION == "0.4.24",
+    check("v0424:version-at-least-0424",
+          tuple(int(x) for x in h.APP_VERSION.split(".")[:3]) >= (0, 4, 24),
+          h.APP_VERSION)
+
+
+def test_v0425_fixes(cfg):
+    """v0.4.25: the ten-cycle review of v0.4.24 found two audit-fidelity
+    gaps. (1) Malformed agent tool calls (a non-dict call item, a
+    function entry that is not an object, arguments that are not valid
+    JSON) were named to the MODEL but produced no line in the operator's
+    run log — an undiagnosable run from outside (the v0.4.22 fix only
+    covered the missing-function-name case). (2) Junk typed into the
+    GUI's numeric fields (server_port, temperature) was silently
+    discarded, keeping the old value with no warning — a silent
+    failure under the house doctrine."""
+    print("v0.4.25 review cycle")
+
+    # 1. malformed tool calls are named in the RUN LOG too
+    #    (scripted agent phase; fake transport, crash-proof)
+    scfg = dict(cfg, agent_mode=True, agent_max_tool_calls=6,
+                round_cap=1, runs_dir=tempfile.mkdtemp(prefix="lcruns-"),
+                context_window=8192, chat_timeout_s=30,
+                agent_phase_timeout_s=60)
+    GOOD = ("```python\nimport sys\n"
+            "if '--self-test' in sys.argv:\n"
+            "    print('PASS alpha')\n"
+            "    print('PASS=1 | FAIL=0')\n"
+            "print('done')\n```\n")
+    seq = [
+        {"content": "c1", "tool_calls": ["not-a-dict"]},
+        {"content": "c2",
+         "tool_calls": [{"id": "1", "function": "list_files"}]},
+        {"content": "c3",
+         "tool_calls": [{"id": "2", "function":
+                         {"name": "write_file",
+                          "arguments": "{bad json"}}]},
+        {"content": GOOD, "tool_calls": []},
+    ]
+    rlogs = []
+    run = h.HarnessRun(scfg, "brief", "", rlogs.append, lambda: None)
+    real_chat, real_ident = h.transport.chat, h.transport.check_identity
+    it = iter(seq)
+
+    def fake_chat(c, messages, timeout_s, tools=None):
+        item = next(it, seq[-1])
+        return (item["content"],
+                {"prompt_tokens": 100, "completion_tokens": 30},
+                item["tool_calls"])
+    h.transport.chat = fake_chat
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "")
+    try:
+        run.run()
+    except Exception as exc:            # noqa: BLE001
+        check("v0425:malformed-calls-no-crash", False,
+              f"run crashed: {type(exc).__name__}: {exc}")
+    finally:
+        h.transport.chat = real_chat
+        h.transport.check_identity = real_ident
+    j = "\n".join(rlogs)
+    check("v0425:malformed-calls-no-crash",
+          "RUN CLEAN" in j or "ROUND 1" in j, j[-200:])
+    check("v0425:non-dict-item-logged",
+          "MALFORMED call — not an object (got str)" in j,
+          "the named error must appear in the operator's run log")
+    check("v0425:function-as-string-logged",
+          "function entry is str, not an object" in j,
+          "the named error must appear in the operator's run log")
+    check("v0425:junk-json-args-logged",
+          "arguments are not valid JSON" in j,
+          "the named error must appear in the operator's run log")
+
+    # 2. the GUI names invalid numeric settings (tkinter is unavailable
+    #    in CI; source check per the v0416 first-probe-error precedent)
+    gsrc = open(os.path.join(
+        ROOT, "localcoder", "gui.py")).read()
+    gsrc = " ".join(gsrc.replace('f"', "").replace('"', "").split())
+    check("v0425:bad-setting-named",
+          "is not a whole number — keeping" in gsrc
+          and "is not a number — keeping" in gsrc,
+          "junk in server_port/temperature must be named, not silently "
+          "discarded")
+
+    # 3. version pin (newest fixture owns the exact pin)
+    check("v0425:version-bumped", h.APP_VERSION == "0.4.25",
           h.APP_VERSION)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main()

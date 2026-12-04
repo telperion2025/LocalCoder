@@ -364,6 +364,13 @@ class HarnessRun(threading.Thread):
                         result = ("ERROR: tool call is not an object "
                                   f"(got {type(tc).__name__}); call a "
                                   "tool from the offered list by name.")
+                        # v0.4.25 (audit fidelity, the v0.4.22 missing-
+                        # name precedent): a malformed call named only
+                        # to the model is invisible in the operator's
+                        # run log — an undiagnosable run from outside.
+                        self.log("  tool: MALFORMED call — not an "
+                                 f"object (got {type(tc).__name__}); "
+                                 "named error returned.")
                         transcript.append(
                             {"role": "tool",
                              "tool_call_id": f"malformed-{calls}",
@@ -377,6 +384,12 @@ class HarnessRun(threading.Thread):
                         # string; .get on it would raise AttributeError
                         # and kill the phase. Named error instead
                         # (the v0.4.3 malformed-call doctrine).
+                        # v0.4.25: name it in the run log too — the
+                        # named error must not be model-only (audit
+                        # fidelity, the v0.4.22 missing-name precedent).
+                        self.log("  tool: MALFORMED call — function "
+                                 f"entry is {type(fn).__name__}, not "
+                                 "an object; named error returned.")
                         fn = {}
                     fname = fn.get("name")
                     raw_args = fn.get("arguments")
@@ -389,6 +402,12 @@ class HarnessRun(threading.Thread):
                             fargs = None
                             result = (f"ERROR: malformed tool "
                                       f"arguments: {exc}")
+                            # v0.4.25: name it in the run log too —
+                            # the named error must not be model-only
+                            # (audit fidelity, the v0.4.22 precedent).
+                            self.log("  tool: MALFORMED call — "
+                                     f"arguments are not valid JSON "
+                                     f"({exc}); named error returned.")
                     if not fname:
                         # v0.4.22: malformed calls were silent in the
                         # run log (the named error went only to the
@@ -748,4 +767,3 @@ class HarnessRun(threading.Thread):
 
         self.log(f"ROUND CAP REACHED ({rounds}) without a clean round. "
                  f"Last artifact: round-{round_no}.py in {run_dir}")
-

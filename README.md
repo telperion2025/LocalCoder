@@ -80,7 +80,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 296-check regression battery: channel fixtures (clean, honest-fail,
+A 302-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -155,7 +155,7 @@ localcoder/
   library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
-tests/run_tests.py         296-check regression battery (headless)
+tests/run_tests.py         302-check regression battery (headless)
 .github/workflows/tests.yml CI: the battery on ubuntu + macOS runners
 ```
 
@@ -166,7 +166,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.24 (review cycle: corrupt-PDF naming guard; 296-check battery).
+its own project home. Version: v0.4.25 (review cycle: malformed-call run-log audit fidelity; bad-setting naming; 302-check battery).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -437,6 +437,33 @@ v0.4.14 (Settings dialog + menubar):
   each guard was mutation-tested (registry minus one key, handler
   rename, clamp-line removal — each a named FAIL).
 
+v0.4.25 (review cycle — 10 passes over v0.4.24, 2 fixes):
+- Ten review passes: baseline battery (296 green), AST lint (clean,
+  no undefined loads), 23 dynamic tool edges (incl. a symlink escape
+  attempt on _safe_path), adversarial fence/target-file round 2, a
+  REAL HTTP round-trip (identity ok/refused/dead named; agent-mode
+  RUN CLEAN with reply, raw, transcript persisted), GUI review, docs
+  + library edges (corrupt db, junk k, empty query all named),
+  channel mutation hammer (timeout, crash, rigging, summary
+  mismatch, missing interpreter — every one a named verdict), a live
+  agent-phase adversarial run (string container, non-dict item,
+  function-as-string, junk JSON args, unknown tool, post-budget
+  storm — each refused/aborted by name), fixes, mutation verify.
+- Fix 1 (audit fidelity): malformed agent tool calls (a non-dict
+  call item, a function entry that is not an object, arguments that
+  are not valid JSON) were named to the MODEL but produced no line
+  in the operator's run log — an undiagnosable run from outside. The
+  v0.4.22 fix covered only the missing-function-name case; all
+  malformed shapes now log "tool: MALFORMED call" in the run log.
+  Mutation-tested (each revert fails its check by name).
+- Fix 2 (no-silent-failures): junk typed into the GUI's numeric
+  fields (server_port, temperature) was silently discarded — the old
+  value stayed and the operator never learned their edit was
+  ignored. Now named: "WARNING: server_port 'x' is not a whole
+  number — keeping 8080." The last good value is kept (never run on
+  a guess). Mutation-tested.
+- Battery: 302 checks.
+
 v0.4.24 (review cycle — 10 passes over v0.4.23, 1 fix):
 - Ten review passes: baseline battery, AST lint (clean), compaction
   boundary tests (<=6 results stubs nothing; junk/0/negative
@@ -702,4 +729,4 @@ v0.4.15 (run_command OS sandbox + CI):
   missing-binary refusal, arg wiring through a fake sandbox-exec,
   and the live macOS probe;
   mutation-tested: refusal bypass, profile network-rule removal, and
-  Settings-registry key removal each produced a named FAIL.
+  Settings-registry key removal each produced a named FAIL

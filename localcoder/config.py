@@ -4,7 +4,7 @@ import os
 import sys
 
 APP_NAME = "LocalCoder"
-APP_VERSION = "0.4.24"
+APP_VERSION = "0.4.25"
 
 # --------------------------------------------------------------------------
 # Config
@@ -89,4 +89,3 @@ def save_config(cfg):
         # where nobody reads them) — return False and let the caller
         # name it (2026-12-05 review, cycle 7)
         return False
-

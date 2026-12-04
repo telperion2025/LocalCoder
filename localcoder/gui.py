@@ -823,16 +823,24 @@ class HarnessUI:
         self.cfg["fetch_allowlist"] = self.var_allowlist.get().strip()
         self.cfg["library_dir"] = self.var_library_dir.get().strip()
         self.cfg["server_model_path"] = self.var_server_model.get().strip()
+        # v0.4.25 (no-silent-failures doctrine): junk typed into a
+        # numeric field was silently discarded — the old value stayed
+        # and the operator never learned their edit was ignored. Name
+        # it; keep the last good value (never run on a guess).
         try:
             self.cfg["server_port"] = int(self.var_server_port.get())
         except ValueError:
-            pass
+            self.log_line(f"WARNING: server_port "
+                          f"{self.var_server_port.get()!r} is not a "
+                          f"whole number — keeping {self.cfg.get('server_port')}.")
         self.cfg["server_cpu_only"] = bool(self.var_server_cpu.get())
         self.cfg["self_test_timeout_s"] = to_int(self.var_timeout, 120)
         try:
             self.cfg["temperature"] = float(self.var_temp.get())
         except ValueError:
-            pass
+            self.log_line(f"WARNING: temperature "
+                          f"{self.var_temp.get()!r} is not a number — "
+                          f"keeping {self.cfg.get('temperature')}.")
         if not save_config(self.cfg):
             # an unwritable home must be named, not silently ignored
             self.log_line("WARNING: could not save "
@@ -905,4 +913,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(
