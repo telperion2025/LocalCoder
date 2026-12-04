@@ -729,4 +729,4 @@ v0.4.15 (run_command OS sandbox + CI):
   missing-binary refusal, arg wiring through a fake sandbox-exec,
   and the live macOS probe;
   mutation-tested: refusal bypass, profile network-rule removal, and
-  Settings-registry key removal each produced a named FAIL
+  Settings-registry key removal each produced a named FAIL.

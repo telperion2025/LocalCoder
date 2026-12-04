@@ -89,3 +89,4 @@ def save_config(cfg):
         # where nobody reads them) — return False and let the caller
         # name it (2026-12-05 review, cycle 7)
         return False
+

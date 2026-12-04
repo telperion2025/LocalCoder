@@ -3223,4 +3223,4 @@ def test_v0425_fixes(cfg):
 
 
 if __name__ == "__main__":
-    sys.exit(main()
+    sys.exit(main())

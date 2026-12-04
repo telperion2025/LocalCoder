@@ -767,3 +767,4 @@ class HarnessRun(threading.Thread):
 
         self.log(f"ROUND CAP REACHED ({rounds}) without a clean round. "
                  f"Last artifact: round-{round_no}.py in {run_dir}")
+
