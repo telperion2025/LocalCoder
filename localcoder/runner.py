@@ -217,6 +217,7 @@ class HarnessRun(threading.Thread):
                      "executes under the real seatbelt")
         warn = int(cfg["ctx_warning_tokens"])
         warned = False
+        compacted = False  # one compaction per phase (v0.4.23)
         peak_in = 0  # v0.4.12: the phase's largest prompt, for the meter
         calls = 0
         refusals = 0  # consecutive post-budget refusals; spam aborts the phase
@@ -274,6 +275,36 @@ class HarnessRun(threading.Thread):
                 warned = True
                 self.log(f"WARNING: agent transcript already {in_tok} "
                          f"tokens (> {warn}); keep tool outputs short.")
+            # v0.4.23 (OpenCode compaction pattern): the old harness
+            # only WARNED while the transcript grew toward the window
+            # and the phase died on the server's context overflow. At
+            # 75% of the window, stub the older tool results (keeping
+            # the most recent whole) so the loop can still converge.
+            # One compaction per phase; named in the log — never silent.
+            if not compacted and in_tok >= int(
+                    0.75 * self._ctx_window(cfg)):
+                compacted = True
+                stubbed = 0
+                saved = 0
+                tool_idx = [i for i, m in enumerate(transcript)
+                            if isinstance(m, dict)
+                            and m.get("role") == "tool"]
+                for i in tool_idx[:-6]:
+                    c = transcript[i].get("content")
+                    if isinstance(c, str) and len(c) > 400:
+                        saved += len(c)
+                        stubbed += 1
+                        transcript[i]["content"] = (
+                            f"COMPACTED: this earlier tool result "
+                            f"({len(c)} chars) was stubbed to protect "
+                            "the context window. Re-run the tool if "
+                            "you still need its contents.")
+                if stubbed:
+                    self.log(
+                        f"agent transcript COMPACTED: {stubbed} old "
+                        f"tool result(s) stubbed, {saved} chars "
+                        "removed; the 6 most recent results are "
+                        "kept whole.")
             if tool_calls:
                 # Container sanity (2026-12-04 review, cycle 3): a
                 # hostile or buggy server can return tool_calls as a
@@ -564,6 +595,18 @@ class HarnessRun(threading.Thread):
                 if agent_out is None:
                     return
                 content, _transcript = agent_out
+                # v0.4.23 (OpenCode session-summary pattern): persist
+                # the final reply EVERY round — the 20261204-004645
+                # run's near-empty replies (28-30 tokens) existed only
+                # in the transcript; the raw file was written only on
+                # extraction fails, so a clean run left no evidence.
+                try:
+                    self.write(f"round-{round_no}-reply.txt",
+                               (content or "(no content in reply)")
+                               + "\n")
+                except OSError as exc:
+                    self.log(f"WARNING: reply for round {round_no} "
+                             f"could not be saved: {exc}")
                 self._persist_transcript(round_no, _transcript)
                 last_prompt = getattr(self, "_phase_peak", 0)
                 prog = os.path.join(self.ws_dir, self.target)

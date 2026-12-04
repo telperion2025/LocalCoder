@@ -80,7 +80,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 287-check regression battery: channel fixtures (clean, honest-fail,
+A 293-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -155,7 +155,7 @@ localcoder/
   library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
-tests/run_tests.py         287-check regression battery (headless)
+tests/run_tests.py         293-check regression battery (headless)
 .github/workflows/tests.yml CI: the battery on ubuntu + macOS runners
 ```
 
@@ -166,7 +166,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.4.22 (hardening cycle: 8 edge-case fixes, 287-check battery).
+its own project home. Version: v0.4.23 (cross-project patterns: OpenCode diff edits + compaction, AnythingLLM relevance scores).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -436,6 +436,35 @@ v0.4.14 (Settings dialog + menubar):
   logs the clamp and still dies with the named phase-timeout message;
   each guard was mutation-tested (registry minus one key, handler
   rename, clamp-line removal — each a named FAIL).
+
+v0.4.23 (cross-project patterns — OpenCode and AnythingLLM):
+- A comparison review against OpenCode (sst/opencode) and AnythingLLM
+  (Mintplex-Labs) source found five patterns worth borrowing; each
+  was implemented, locked by a battery check, and mutation-tested.
+- OpenCode's diff-visible edits: edit_file now returns a unified
+  diff of what actually changed (clipped, so one whole-file rewrite
+  cannot bloat the transcript) and write_file confirms with
+  chars/lines counts — the model verifies edits without a read_file
+  round-trip, and the persisted transcript shows every change.
+- OpenCode's compaction: when the agent transcript's prompt reaches
+  75% of the context window, older tool results (keeping the 6 most
+  recent whole) are stubbed so the loop can still converge instead
+  of dying on the server's context overflow. One compaction per
+  phase, named in the log — never silent.
+- OpenCode's session summaries: every agent round now persists its
+  final reply as round-N-reply.txt (clean runs previously left no
+  evidence of what the model actually said — the near-empty-reply
+  mystery had nothing to inspect).
+- AnythingLLM's relevance transparency: search_library shows each
+  passage's bm25 score (it was computed and discarded), so the model
+  can weigh weak hits instead of treating every result as equally
+  authoritative.
+- Battery: 293 checks. The v0423 fixture covers write counts, the
+  edit diff, the bm25 display, reply persistence, and a scripted
+  8-tool-call run whose second call reports 7000 prompt tokens —
+  compaction fires and is named. Mutations: removing the diff, the
+  compaction gate, the reply write, or the score display each fail
+  their checks by name.
 
 v0.4.22 (hardening cycle — 10-pass review, 8 fixes):
 - A ten-cycle review (compile/AST lint, then adversarial edge tests

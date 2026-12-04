@@ -1,6 +1,7 @@
 """Agent tools: bounded, loud, workspace-confined execution.
 Every tool failure is returned as ERROR: text the model can read;
 nothing raises, nothing hangs, nothing leaves the workspace."""
+import difflib
 import os
 import shutil
 import subprocess
@@ -330,9 +331,15 @@ def tool_execute(*, ws, cfg, name, args):
         if name == "write_file":
             p = _safe_path(ws, args["path"])
             os.makedirs(os.path.dirname(p) or ws, exist_ok=True)
+            content = args["content"]
             with open(p, "w", encoding="utf-8") as f:
-                f.write(args["content"])
-            return f"wrote {len(args['content'])} chars to {args['path']}"
+                f.write(content)
+            # v0.4.23 (OpenCode pattern): confirm the write with
+            # concrete counts so the model can verify without a
+            # read_file round-trip.
+            return (f"wrote {len(content)} chars / "
+                    f"{content.count(chr(10)) + 1} lines to "
+                    f"{args['path']}")
         if name == "edit_file":
             p = _safe_path(ws, args["path"])
             with open(p, "r", encoding="utf-8") as f:
@@ -344,9 +351,21 @@ def tool_execute(*, ws, cfg, name, args):
             if n > 1:
                 return (f"ERROR: old_string occurs {n} times in "
                         f"{args['path']}; make it unique.")
+            new_text = text.replace(old, new, 1)
             with open(p, "w", encoding="utf-8") as f:
-                f.write(text.replace(old, new, 1))
-            return f"edited {args['path']}"
+                f.write(new_text)
+            # v0.4.23 (OpenCode pattern): return the unified diff so
+            # the edit is VISIBLE — the model (and the operator, via
+            # the persisted transcript) can verify what actually
+            # changed instead of trusting "edited path".
+            diff = "".join(difflib.unified_diff(
+                text.splitlines(keepends=True),
+                new_text.splitlines(keepends=True),
+                fromfile=args["path"], tofile=args["path"])).strip()
+            # v0.4.23: a whole-file rewrite diff can be thousands of
+            # lines — clip it so one edit cannot bloat the transcript
+            # the compaction path exists to protect.
+            return _clip(f"edited {args['path']} — diff:\n{diff}")
         if name == "run_command":
             if cfg.get("network_mode", "offline") != "open":
                 low = " " + args["command"] + " "

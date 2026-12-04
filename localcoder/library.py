@@ -217,8 +217,13 @@ def search_library(db_path, query, k=4):
     if not rows:
         return (f"No library passages matched {q!r}. Try different "
                 "keywords or fewer of them.")
-    parts = [f"{len(rows)} passage(s) matched {q!r}:"]
-    for book, path, idx, off, snip, _score in rows:
+    parts = [f"{len(rows)} passage(s) matched {q!r} "
+             "(ordered by bm25 relevance; lower is stronger):"]
+    for book, path, idx, off, snip, score in rows:
+        # v0.4.23 (AnythingLLM pattern): show the relevance score per
+        # passage so the model can weigh weak hits instead of treating
+        # every result as equally authoritative.
         parts.append(f"--- {book} (chunk {idx}, char {off},"
-                     f" {os.path.basename(path)}) ---\n{snip}")
+                     f" {os.path.basename(path)},"
+                     f" bm25={score:.2f}) ---\n{snip}")
     return "\n\n".join(parts)

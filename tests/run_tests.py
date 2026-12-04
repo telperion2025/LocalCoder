@@ -447,6 +447,7 @@ def main():
     test_v0420_fixes(cfg)
     test_v0421_fixes(cfg)
     test_v0422_fixes(cfg)
+    test_v0423_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -2948,8 +2949,129 @@ def test_v0422_fixes(cfg):
           and "HARNESS ERROR" not in joined,
           [l for l in logs if "UTF-8" in l][-1:])
 
-    # 8. version pin (newest fixture owns the exact pin)
-    check("v0422:version-bumped", h.APP_VERSION == "0.4.22",
+    # 8. version floor (the newest fixture owns the exact pin)
+    check("v0422:version-at-least-0422",
+          tuple(int(x) for x in h.APP_VERSION.split(".")[:3])
+          >= (0, 4, 22), h.APP_VERSION)
+
+
+
+
+def test_v0423_fixes(cfg):
+    """v0.4.23: patterns borrowed from OpenCode (diff-visible edits,
+    write counts, reply persistence, mid-phase transcript compaction)
+    and AnythingLLM (per-passage bm25 relevance scores). Found by a
+    comparison review against both projects' source, not by bugs in
+    live runs."""
+    print("v0.4.23 cross-project patterns")
+    from localcoder import tools, library
+
+    ws = tempfile.mkdtemp(prefix="lcws23-")
+
+    # 1. write_file confirms with counts
+    r = tools.tool_execute(ws=ws, cfg=dict(network_mode="offline"),
+                           name="write_file",
+                           args={"path": "a.py", "content": "x\ny\n"})
+    check("v0423:write-counts",
+          r == "wrote 4 chars / 3 lines to a.py", r)
+
+    # 2. edit_file returns a visible unified diff
+    r = tools.tool_execute(ws=ws, cfg=dict(network_mode="offline"),
+                           name="edit_file",
+                           args={"path": "a.py", "old_string": "y",
+                                 "new_string": "z"})
+    check("v0423:edit-diff",
+          r.startswith("edited a.py") and "-y" in r and "+z" in r
+          and "@@" in r, r[:120])
+
+    # 3. search_library shows bm25 scores
+    d = tempfile.mkdtemp(prefix="lclib23-")
+    db = os.path.join(d, "lib.db")
+    with open(os.path.join(d, "book.txt"), "w") as f:
+        f.write("the quick brown fox jumps over the lazy dog")
+    library.build_index(d, db)
+    r = library.search_library(db, "fox", 4)
+    check("v0423:library-bm25-shown",
+          "bm25=" in r and "ordered by bm25 relevance" in r, r[:120])
+
+    # 4. every agent round persists its final reply
+    cfg2 = dict(cfg, agent_mode=True,
+                runs_dir=tempfile.mkdtemp(prefix="lcruns23-"),
+                agent_max_tool_calls=4, round_cap=1)
+    seq = [
+        {"content": "", "usage": {"prompt_tokens": 10,
+                                  "completion_tokens": 5},
+         "tool_calls": [{"id": "t1", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({
+                                          "path": "palindrome.py",
+                                          "content": GOOD_PROGRAM})}}]},
+        {"content": "all done, verified",
+         "usage": {"prompt_tokens": 20, "completion_tokens": 2},
+         "tool_calls": []},
+    ]
+    def fake_chat(c, m, t_, tools=None):
+        msg = seq.pop(0)
+        return (msg["content"], msg["usage"], msg["tool_calls"])
+    orig_chat, orig_ident = h.transport.chat, h.transport.check_identity
+    h.transport.chat = fake_chat
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+    logs = []
+    try:
+        run = h.HarnessRun(
+            cfg2, "Write a function to palindrome.py. Self-test it.",
+            "", logs.append, lambda: None)
+        run.run()
+        reply_path = os.path.join(run.run_dir, "round-1-reply.txt")
+        check("v0423:reply-persisted",
+              os.path.exists(reply_path)
+              and open(reply_path).read().strip()
+              == "all done, verified",
+              reply_path if os.path.exists(reply_path) else "missing")
+    finally:
+        h.transport.chat = orig_chat
+        h.transport.check_identity = orig_ident
+
+    # 5. mid-phase compaction at 75% of the window (8 tool results,
+    #    the second chat call reports in_tok over the threshold)
+    cfg3 = dict(cfg, agent_mode=True,
+                runs_dir=tempfile.mkdtemp(prefix="lcruns23b-"),
+                agent_max_tool_calls=12, round_cap=1,
+                ctx_warning_tokens=1)
+    calls_out = []
+
+    def fake_chat2(c, m, t_, tools=None):
+        calls_out.append(len(m))
+        if len(calls_out) == 1:
+            tcs = [{"id": f"t{i}", "type": "function",
+                    "function": {"name": "run_command",
+                                 "arguments": json.dumps(
+                                     {"command":
+                                      "head -c 600 /dev/zero | "
+                                      "tr '\\0' 'x'"}
+                                 )}} for i in range(8)]
+            return ("", {"prompt_tokens": 50, "completion_tokens": 5},
+                    tcs)
+        return ("done", {"prompt_tokens": 7000,
+                         "completion_tokens": 2}, [])
+    h.transport.chat = fake_chat2
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "ok")
+    logs2 = []
+    try:
+        run2 = h.HarnessRun(
+            cfg3, "Write a function to palindrome.py. Self-test it.",
+            "", logs2.append, lambda: None)
+        run2.run()
+    finally:
+        h.transport.chat = orig_chat
+        h.transport.check_identity = orig_ident
+    joined = chr(10).join(logs2)
+    check("v0423:compaction-fires",
+          "transcript COMPACTED" in joined and "kept whole" in joined,
+          [l for l in logs2 if "COMPACTED" in l][-1:])
+
+    # 6. version pin (newest fixture owns the exact pin)
+    check("v0423:version-bumped", h.APP_VERSION == "0.4.23",
           h.APP_VERSION)
 
 
