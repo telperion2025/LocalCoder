@@ -166,7 +166,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.6.0 (GitHub integration + review cycles + discussion mode; 349-check battery).
+its own project home. Version: v0.6.1 (GitHub integration + review cycles + discussion mode; 352-check battery).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -436,6 +436,22 @@ v0.4.14 (Settings dialog + menubar):
   logs the clamp and still dies with the named phase-timeout message;
   each guard was mutation-tested (registry minus one key, handler
   rename, clamp-line removal — each a named FAIL).
+
+v0.6.1 (review cycle — 10 passes over v0.6.0, 1 fix):
+- Ten passes: baseline battery (349 green), AST lint (clean),
+  discussion-mode edge probes (empty replies, reply-write failure
+  named, STOP mid-generation, agent budget abort), GUI static
+  review, config round-trip and legacy-merge probes, log honesty
+  read, mutation verify, hostile reply-shape and flag-value fuzz,
+  3-run soak.
+- Fix (log honesty): in a discussion run the log used to print
+  "artifact target: program.py" and could spuriously warn about
+  stacked briefs ("Only the first named .py file ... is the artifact
+  target") — both false in a lane where nothing is graded, and a
+  legitimate multi-directive discussion brief tripped the warning.
+  Both lines are now gated off in discussion mode; graded runs keep
+  them unchanged.
+- Battery: 352 checks.
 
 v0.6.0 (discussion mode):
 - New discussion_mode setting (Settings → Rounds, default off): an

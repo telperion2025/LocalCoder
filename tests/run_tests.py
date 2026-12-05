@@ -453,6 +453,7 @@ def main():
     test_v0500_fixes(cfg)
     test_v0501_fixes(cfg)
     test_v0600_discussion(cfg)
+    test_v0601_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -3716,8 +3717,63 @@ def test_v0600_discussion(cfg):
           "Discussion mode" in gsrc and "discussion_mode" in gsrc,
           "a regime toggle the operator cannot set is not a feature")
 
-    # 6. version pin (newest fixture owns the exact pin)
-    check("v0600:version-bumped", h.APP_VERSION == "0.6.0",
+    # 6. version pin (the exact pin moves to the newest fixture)
+    check("v0600:version-at-least-0600",
+          tuple(int(x) for x in h.APP_VERSION.split(".")[:3]) >= (0, 6, 0),
+          h.APP_VERSION)
+
+
+def test_v0601_fixes(cfg):
+    """v0.6.1: the ten-cycle review of v0.6.0 discussion mode, 1 fix.
+    In a discussion run the log used to claim an artifact target
+    ("artifact target: program.py") and could spuriously warn about
+    stacked briefs "Only the first named .py file (program.py) is the
+    artifact target" — both lies in a lane where nothing is graded,
+    and a legitimate multi-directive discussion brief tripped the
+    warning. Nothing is graded in the lane; the log must not say
+    otherwise. Graded runs keep both lines (regression lock)."""
+    print("v0.6.1 review cycle")
+
+    def scripted(discussion, brief, reply):
+        scfg = dict(cfg, discussion_mode=discussion, round_cap=1,
+                    runs_dir=tempfile.mkdtemp(prefix="lcruns61-"),
+                    context_window=8192, chat_timeout_s=30)
+        rlogs = []
+        run = h.HarnessRun(scfg, brief, "", rlogs.append, lambda: None)
+        real_chat, real_ident = h.transport.chat, h.transport.check_identity
+        h.transport.chat = lambda c, m, t, tools=None: (
+            reply, {"prompt_tokens": 10, "completion_tokens": 5}, [])
+        h.transport.check_identity = lambda c, timeout_s=10: (True, "")
+        try:
+            run.run()
+        except Exception as exc:            # noqa: BLE001
+            check("v0601:scripted-no-crash", False,
+                  f"run crashed: {type(exc).__name__}: {exc}")
+        finally:
+            h.transport.chat = real_chat
+            h.transport.check_identity = real_ident
+        return "\n".join(rlogs)
+
+    # 1. discussion log tells the truth about the lane
+    MULTI = ("Discuss the harness design.\nWrite your thoughts.\n"
+             "Explore the token boundary.")
+    j = scripted(True, MULTI, "prose reply")
+    check("v0601:discussion-log-honest",
+          "artifact target" not in j and "stacked briefs" not in j
+          and "DISCUSSION MODE — ungraded" in j
+          and "DISCUSSION COMPLETE at round 1" in j,
+          j[:300])
+
+    # 2. graded runs keep both lines (the fix gates, never deletes)
+    j = scripted(False, MULTI, "```python\nprint(1)\n```")
+    check("v0601:graded-keeps-target-lines",
+          "artifact target: program.py" in j
+          and "stacked briefs" in j,
+          "graded runs must keep the stacked-brief warning and the "
+          "artifact-target line")
+
+    # 3. version pin (newest fixture owns the exact pin)
+    check("v0601:version-bumped", h.APP_VERSION == "0.6.1",
           h.APP_VERSION)
 
 

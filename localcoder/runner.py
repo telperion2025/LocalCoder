@@ -576,6 +576,23 @@ class HarnessRun(threading.Thread):
         brief_path = os.path.join(run_dir, "brief.txt")
         with open(brief_path, "w", encoding="utf-8") as f:
             f.write(self.brief + "\n")
+        # v0.6.0: discussion mode — an ungraded lane. The mode changes
+        # what the HARNESS does with the reply, never what the model is
+        # asked to do: no system-prompt regime switch to comply with.
+        # Identity guard, run log, watchdogs, STOP and reply evidence
+        # all stay; the lint/self-test channels and the artifact
+        # contract are skipped for the whole run. The flag is read
+        # BEFORE the stacked-brief warning and the artifact-target
+        # line: v0.6.1 — both talked about an artifact target that
+        # does not exist in this lane, and a legitimate multi-line
+        # discussion brief spuriously tripped the stacked-brief
+        # warning. Nothing is graded here; the log must not say
+        # otherwise.
+        discussion = bool(cfg.get("discussion_mode"))
+        if discussion:
+            self.log("DISCUSSION MODE — ungraded: lint and self-test "
+                     "channels are skipped, no artifact is demanded, "
+                     "the reply is saved as round-N-reply.txt.")
         # v0.4.21: stacked-brief detection. Two live runs (20261203-
         # 224844, 20261204-004645) shipped ~12 briefs pasted on top
         # of each other in the GUI field; nothing in the harness ever
@@ -587,7 +604,7 @@ class HarnessRun(threading.Thread):
                             r"implement|fix|refactor)\b", ln, re.I)])
         except Exception:
             n_tasks = 0
-        if n_tasks >= 2:
+        if n_tasks >= 2 and not discussion:
             self.log(
                 f"WARNING: the brief looks like {n_tasks} stacked "
                 "briefs (multiple imperative task lines). Only the "
@@ -595,9 +612,10 @@ class HarnessRun(threading.Thread):
                 "artifact target, and the model will see every line "
                 "as part of one task. Clear the brief field "
                 "(File → New Brief) and paste a single brief.")
-        self.log(f"artifact target: {self.target} "
-                 + ("(named in brief)" if self.target != "program.py"
-                    else "(default: not named in brief)"))
+        if not discussion:
+            self.log(f"artifact target: {self.target} "
+                     + ("(named in brief)" if self.target != "program.py"
+                        else "(default: not named in brief)"))
         if self.docs:
             self.write("reference-docs.txt", self.docs)
 
@@ -607,17 +625,6 @@ class HarnessRun(threading.Thread):
         last_code = None  # last artifact sent to verification
         rounds = int(cfg["round_cap"])
         agent_mode = bool(cfg.get("agent_mode"))
-        # v0.6.0: discussion mode — an ungraded lane. The mode changes
-        # what the HARNESS does with the reply, never what the model is
-        # asked to do: no system-prompt regime switch to comply with.
-        # Identity guard, run log, watchdogs, STOP and reply evidence
-        # all stay; the lint/self-test channels and the artifact
-        # contract are skipped for the whole run.
-        discussion = bool(cfg.get("discussion_mode"))
-        if discussion:
-            self.log("DISCUSSION MODE — ungraded: lint and self-test "
-                     "channels are skipped, no artifact is demanded, "
-                     "the reply is saved as round-N-reply.txt.")
         if agent_mode:
             self.ws_dir = os.path.join(run_dir, "ws")
             os.makedirs(self.ws_dir, exist_ok=True)
