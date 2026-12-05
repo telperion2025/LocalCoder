@@ -7,12 +7,19 @@ mode with tool use and a three-tier network policy.
 Design doctrine: no silent failures. Every channel is bounded by a
 watchdog; every failure is named; every verdict is audited.
 
+Using the app? See **USER_MANUAL.md** — the task-oriented guide
+(first run, all settings, reading the run log, troubleshooting).
+
 ## Quick start
 
 ```bash
-llama-server -m /path/to/model.gguf -c 16384 --port 8080 --host 127.0.0.1
 python3 harness.py
 ```
+
+(Or start llama-server yourself: `llama-server -m /path/to/model.gguf
+-c 16384 --port 8080 --host 127.0.0.1` — the harness detects an
+already-running server, uses it, and never kills one it did not
+start.)
 
 - Pick the GGUF with Browse and press "Start server" (or point the
   Endpoint at an already-running llama-server). The model name is
@@ -52,6 +59,44 @@ Tick "Agent (tools)" to give the model a tool loop, OpenCode-style:
   (`agent_phase_timeout_s`). Every limit violation is a named log line,
   never a hang.
 
+## Server management (v0.4.8+)
+
+The Server row starts and stops llama-server itself: pick the GGUF
+(Browse), port and CPU-only flag (default on — GPU watchdog crashes
+were observed on Macs), Start. Health is polled; a slow CPU load of
+a 3B is normal (up to 3 min). The model name auto-sets from
+/v1/models, the endpoint syncs to the started port. Doctrine:
+LocalCoder only kills servers it started — an external server on the
+port is detected, used, and left alive on quit (a warning names it
+if it lingers).
+
+## Discussion mode (v0.6)
+
+Settings → Rounds → Discussion mode: an ungraded lane. No lint, no
+self-test, nothing graded; the reply is saved verbatim as
+round-N-reply.txt (both modes); a code block in the reply is named,
+never graded; the run is banner-tagged and ends after round 1.
+Agent tools stay available (discuss issue #N with the issue open).
+
+## GitHub integration (v0.5)
+
+Settings → GitHub (repo, PAT, author): the agent gains git_clone,
+git_pull, git_status, git_diff, git_commit, git_push,
+github_list_issues, github_read_issue. All egress results (clone,
+pull, push — success AND failure) are named in the run log, never
+transcript-only. The token is passed via extraheader and scrubbed
+(raw + base64) from git output; it is plaintext in the config file
+(a named warning on every save) and visible in argv during a git
+call — scope the PAT to the one repo.
+
+## Context meter (v0.4.12)
+
+A "context window: N tokens" banner at run start and a per-generation
+"used/window (P%)" meter line; when past-round feedback passes
+ctx_compress_fraction of the window it is trimmed to the newest
+ctx_keep_feedback items, named in the log and marked in the prompt —
+never a silent deletion.
+
 ## Network policy (v0.3)
 
 Selected in the GUI; every mode states its rules in the system prompt:
@@ -80,7 +125,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 335-check regression battery: channel fixtures (clean, honest-fail,
+A 371-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -133,7 +178,11 @@ Build index. Formats: .txt .md .py .csv .json .htm .html .epub
 (natively, as zip+xhtml) and .pdf (needs `pip install pypdf`).
 Everything indexes locally into an SQLite FTS5 database
 (`~/.localcoder-library.db`) — keyword search, bm25-ranked, provenance
-(book, chunk, offset) on every passage.
+(book, chunk, offset) on every passage. The index persists; rebuild
+when the corpus changes. One book that fails to index is a named
+SKIPPED and the build continues (v0.6.4: one bad book never kills
+the library; unpaired surrogates from PDF math extraction are
+sanitized before storage).
 
 In agent mode the model gets a `search_library` tool: audited like
 every other tool, budget-counted, offline-safe (retrieval is local).
@@ -155,7 +204,8 @@ localcoder/
   library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
-tests/run_tests.py         335-check regression battery (headless)
+tests/run_tests.py         371-check regression battery (headless)
+USER_MANUAL.md             task-oriented user guide (driving the app)
 .github/workflows/tests.yml CI: the battery on ubuntu + macOS runners
 ```
 
