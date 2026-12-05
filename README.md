@@ -166,7 +166,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.6.2 (GitHub integration + review cycles + discussion mode; 359-check battery).
+its own project home. Version: v0.6.3 (GitHub integration + review cycles + discussion mode; 363-check battery).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -436,6 +436,22 @@ v0.4.14 (Settings dialog + menubar):
   logs the clamp and still dies with the named phase-timeout message;
   each guard was mutation-tested (registry minus one key, handler
   rename, clamp-line removal — each a named FAIL).
+
+v0.6.3 (review cycle — 10 passes over v0.6.2, 1 fix):
+- Ten passes: refetch + baseline (359 green), tools.py full read
+  (798 lines, all hostile paths land in named ERRORs), GUI settings
+  and attribute audit, compression/run-dir edges, a multi-round
+  integration probe of the v0.6.2 mismatch feedback (the wording
+  reaches the model's round-2 prompt; run converges), 900-call
+  fresh-seed fuzz (zero escapes), a discussion+agent+git combo probe,
+  mutation verify, 3-run soak.
+- Fix (egress is never transcript-only): git_clone/git_pull results
+  were named only in the model transcript, and even a FAILED git push
+  was invisible in the run log (only successful pushes were named).
+  All three are network egress: clone, pull and push results —
+  success AND failure — are now named in the run log ("git CLONE —
+  ...", "git PULL — ...", "git PUSH — ...").
+- Battery: 363 checks.
 
 v0.6.2 (review cycle — 10 passes over v0.6.1, 2 fixes):
 - Ten passes: refetch + baseline (352 green), agent-phase and

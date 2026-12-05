@@ -463,15 +463,23 @@ class HarnessRun(threading.Thread):
                                 "filesystem). The call cannot be "
                                 "killed safely; aborting the phase.")
                             return None
-                        elif fname == "git_push" \
-                                and not result.startswith("ERROR"):
+                        elif fname in ("git_clone", "git_pull",
+                                       "git_push"):
                             # v0.5: a push is an egress — its result
                             # (branch, remote) is named in the run log,
                             # not only the model transcript. The
                             # operator sees exactly what left the
                             # machine, even without opening the JSON.
-                            self.log("  git PUSH — "
-                                     + result.splitlines()[0])
+                            # v0.6.3: clone and pull are network
+                            # egress too, and a FAILED egress is
+                            # named as loudly as a successful one —
+                            # a clone that died on a bad token or a
+                            # refused network was transcript-only.
+                            self.log("  git "
+                                     + {"git_clone": "CLONE",
+                                        "git_pull": "PULL",
+                                        "git_push": "PUSH"}[fname]
+                                     + " — " + result.splitlines()[0])
                     transcript.append({"role": "tool",
                                        "tool_call_id": cid,
                                        "content": result})

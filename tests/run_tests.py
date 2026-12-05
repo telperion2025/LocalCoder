@@ -455,6 +455,7 @@ def main():
     test_v0600_discussion(cfg)
     test_v0601_fixes(cfg)
     test_v0602_fixes(cfg)
+    test_v0603_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -3854,8 +3855,120 @@ def test_v0602_fixes(cfg):
             if "hnd" in dir() and hnd is not None:
                 stop_server(hnd)
 
-    # -- 3. version pin (newest fixture owns the exact pin) -------
-    check("v0602:version-bumped", h.APP_VERSION == "0.6.2",
+    # -- 3. version pin (the exact pin moves to the newest fixture) -
+    check("v0602:version-at-least-0602",
+          tuple(int(x) for x in h.APP_VERSION.split(".")[:3]) >= (0, 6, 2),
+          h.APP_VERSION)
+
+
+def test_v0603_fixes(cfg):
+    """v0.6.3: the third ten-cycle review, 1 fix. git_clone/git_pull
+    are network egress, but their results were transcript-only (only
+    a SUCCESSFUL push was named in the run log) — a clone that died on
+    a bad token or a refused network was invisible to the operator
+    without opening the transcript JSON. Doctrine: egress is never
+    transcript-only, and a FAILED egress is named as loudly as a
+    successful one."""
+    print("v0.6.3 review cycle")
+    import stat
+    from localcoder import tools as T
+
+    def fake_git(path, fail_clone=False, fail_push=False):
+        with open(path, "w") as f:
+            f.write(f"""#!/bin/bash
+sub=""; expect=""
+for a in "$@"; do
+  if [ "$expect" = "1" ]; then expect=""; continue; fi
+  if [ "$a" = "-c" ]; then expect="1"; continue; fi
+  if [ -z "$sub" ]; then sub="$a"; fi
+done
+if [ "$sub" = "clone" ]; then
+  {'echo "fatal: bad token (probe)"; exit 128' if fail_clone else 'dest=""; for a in "$@"; do dest="$a"; done\n  mkdir -p "$dest/.git"; echo Cloning; exit 0'}
+fi
+if [ "$sub" = "push" ]; then
+  {'echo "fatal: push refused (probe)"; exit 128' if fail_push else 'echo pushed; exit 0'}
+fi
+exit 0
+""")
+        os.chmod(path, stat.S_IRWXU)
+
+    real_find_git = T._find_git
+
+    def run_agent(git_path, calls):
+        scfg = dict(cfg, agent_mode=True, agent_max_tool_calls=8,
+                    round_cap=1, runs_dir=tempfile.mkdtemp(prefix="lcr63-"),
+                    context_window=8192, chat_timeout_s=30,
+                    agent_phase_timeout_s=60, agent_tool_timeout_s=20,
+                    network_mode="fetch", github_repo="o/n",
+                    github_token="t63")
+        rlogs = []
+        run = h.HarnessRun(scfg, "write program.py", "",
+                           rlogs.append, lambda: None)
+        prog = ("```python\nimport sys\n"
+                "if '--self-test' in sys.argv:\n"
+                "    print('PASS alpha')\n"
+                "    print('PASS=1 | FAIL=0')\n"
+                "print('done')\n```\n")
+        # each scripted call entry is ONE tool call per model turn,
+        # wrapped in the reply shape chat() returns
+        served = [{"content": "c", "tool_calls": [c_]} for c_ in calls] \
+            + [{"content": prog, "tool_calls": []}]
+        it = iter(served)
+        real_chat, real_ident = h.transport.chat, h.transport.check_identity
+
+        def fake_chat(c, messages, timeout_s, tools=None):
+            item = next(it, served[-1])
+            return (item["content"],
+                    {"prompt_tokens": 100, "completion_tokens": 30},
+                    item["tool_calls"])
+        h.transport.chat = fake_chat
+        h.transport.check_identity = lambda c, timeout_s=10: (True, "")
+        try:
+            run.run()
+        except Exception as exc:            # noqa: BLE001
+            check("v0603:scripted-no-crash", False,
+                  f"run crashed: {type(exc).__name__}: {exc}")
+        finally:
+            h.transport.chat = real_chat
+            h.transport.check_identity = real_ident
+        return "\n".join(rlogs)
+
+    def tc(name, args="{}"):
+        return {"id": name, "function": {"name": name, "arguments": args}}
+
+    fake_dir = tempfile.mkdtemp(prefix="lcg63-")
+    fake_git_path = os.path.join(fake_dir, "git-ok")
+    fake_git(fake_git_path)  # succeeds clone + push
+    T._find_git = lambda: fake_git_path
+    try:
+        j = run_agent(fake_git_path,
+                      [tc("git_clone"), tc("git_commit",
+                       json.dumps({"message": "probe commit"})),
+                       tc("git_push")])
+        check("v0603:clone-named",
+              "git CLONE — cloned o/n into workspace/repo" in j,
+              "a successful clone is egress and must be in the run log")
+        check("v0603:push-still-named",
+              "git PUSH — pushed workspace/repo -> origin (o/n)" in j,
+              "the v0.5 push-naming must survive the generalisation")
+    finally:
+        T._find_git = real_find_git
+
+    # 2. clone FAILURE named in the run log
+    fake_fail = os.path.join(fake_dir, "git-fail")
+    fake_git(fake_fail, fail_clone=True, fail_push=True)
+    T._find_git = lambda: fake_fail
+    try:
+        j = run_agent(fake_fail, [tc("git_clone")])
+        check("v0603:clone-failure-named",
+              "git CLONE — ERROR: git clone failed" in j
+              and "bad token (probe)" in j,
+              "a failed egress is named as loudly as a successful one")
+    finally:
+        T._find_git = real_find_git
+
+    # 3. version pin (newest fixture owns the exact pin)
+    check("v0603:version-bumped", h.APP_VERSION == "0.6.3",
           h.APP_VERSION)
 
 
