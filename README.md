@@ -166,7 +166,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.6.1 (GitHub integration + review cycles + discussion mode; 352-check battery).
+its own project home. Version: v0.6.2 (GitHub integration + review cycles + discussion mode; 359-check battery).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -436,6 +436,23 @@ v0.4.14 (Settings dialog + menubar):
   logs the clamp and still dies with the named phase-timeout message;
   each guard was mutation-tested (registry minus one key, handler
   rename, clamp-line removal — each a named FAIL).
+
+v0.6.2 (review cycle — 10 passes over v0.6.1, 2 fixes):
+- Ten passes: refetch + baseline (352 green), agent-phase and
+  compaction deep read, prompts.py full read, server input edges,
+  transport.py full read, channels.py full read, docs/library hostile
+  sweeps, mutation verify, 3-run soak.
+- Fix 1 (truthful feedback): a program with FAIL lines could still
+  print a hardcoded clean summary ("PASS=2 | FAIL=0") next to them —
+  the R6 live-run rigging pattern. The verdict was already "fail", but
+  the feedback echoed the program's own lie as "SUMMARY: PASS=2 |
+  FAIL=0", endorsing it. The mismatch is now NAMED with the observed
+  counts; an honest summary next to FAIL lines keeps its plain echo.
+- Fix 2 (no-silent-failures): a junk server_ctx (hand-edited config)
+  was silently skipped — the server started without the requested
+  context size and nobody was told. Now a named WARNING; the server
+  still starts.
+- Battery: 359 checks.
 
 v0.6.1 (review cycle — 10 passes over v0.6.0, 1 fix):
 - Ten passes: baseline battery (349 green), AST lint (clean),

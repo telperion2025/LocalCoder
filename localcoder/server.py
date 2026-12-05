@@ -131,7 +131,15 @@ def start_server(cfg, log_fn):
         try:
             cmd += ["--ctx-size", str(int(cfg["server_ctx"]))]
         except (TypeError, ValueError):
-            pass
+            # v0.6.2 (no-silent-failures): a junk ctx from a
+            # hand-edited config used to be silently skipped — the
+            # server started without the requested context size and
+            # nobody was told. Name it and start anyway (the operator
+            # sees the remedy; same doctrine as the GUI's named
+            # junk-setting warnings, v0.4.25).
+            log(f"WARNING: server_ctx {cfg.get('server_ctx')!r} is "
+                "not a number — starting WITHOUT --ctx-size; the "
+                "server uses its own default context size.")
     if cfg.get("server_cpu_only", True):
         # explicit CPU-only: zero GPU layers, no matter what
         # llama.cpp would auto-detect (the user's requirement: the

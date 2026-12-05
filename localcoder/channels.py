@@ -235,7 +235,23 @@ def channel_selftest(path, cfg):
     summary_text = (f"PASS={len(passes)} | FAIL={len(fails)} (lines seen)"
                     if not summary else summary.group(0))
     if fails:
-        feedback.append(f"SUMMARY: {summary_text}")
+        # v0.6.2 (truthful feedback): a program with FAIL lines could
+        # still print a hardcoded clean summary ("PASS=2 | FAIL=0")
+        # next to them — the R6 live-run rigging pattern. The verdict
+        # was already "fail", but the feedback used to echo the
+        # program's own lie as "SUMMARY: PASS=2 | FAIL=0", endorsing
+        # it. Name the mismatch instead, the same wording as the
+        # no-FAILs path.
+        if summary and (int(summary.group(1)) != len(passes)
+                        or int(summary.group(2)) != len(fails)):
+            feedback.append(
+                f"SUMMARY MISMATCH: your summary line says "
+                f"{summary.group(0)} but your output contained "
+                f"{len(passes)} PASS lines and {len(fails)} FAIL lines. "
+                "The summary must be computed from your actual pass/fail "
+                "counters, never hardcoded.")
+        else:
+            feedback.append(f"SUMMARY: {summary_text}")
         return "fail", feedback
     if summary:
         return "clean", [f"SELF-TEST CLEAN. {summary.group(0)}"]

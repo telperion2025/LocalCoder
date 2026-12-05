@@ -454,6 +454,7 @@ def main():
     test_v0501_fixes(cfg)
     test_v0600_discussion(cfg)
     test_v0601_fixes(cfg)
+    test_v0602_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -3772,8 +3773,89 @@ def test_v0601_fixes(cfg):
           "graded runs must keep the stacked-brief warning and the "
           "artifact-target line")
 
-    # 3. version pin (newest fixture owns the exact pin)
-    check("v0601:version-bumped", h.APP_VERSION == "0.6.1",
+    # 3. version pin (the exact pin moves to the newest fixture)
+    check("v0601:version-at-least-0601",
+          tuple(int(x) for x in h.APP_VERSION.split(".")[:3]) >= (0, 6, 1),
+          h.APP_VERSION)
+
+
+def test_v0602_fixes(cfg):
+    """v0.6.2: the second ten-cycle review of v0.6.0/v0.6.1, 2 fixes.
+    (1) Truthful feedback: a program with FAIL lines could still print
+    a hardcoded clean summary ("PASS=2 | FAIL=0") next to them — the
+    R6 live-run rigging pattern. The verdict was already "fail", but
+    the feedback echoed the program's own lie as "SUMMARY: PASS=2 |
+    FAIL=0", endorsing it. The mismatch is now NAMED (same wording as
+    the no-FAILs path) and never echoed as endorsed truth. An HONEST
+    summary next to FAIL lines is still echoed plainly.
+    (2) No-silent-failures: a junk server_ctx (hand-edited config)
+    was silently skipped — the server started without the requested
+    context size and nobody was told. Now a named WARNING; the server
+    still starts."""
+    print("v0.6.2 review cycle")
+
+    # -- 1. rigged summary next to FAIL lines --------------------
+    def selftest_src(summary):
+        return ("import sys\n"
+                "if '--self-test' in sys.argv:\n"
+                "    print('PASS alpha')\n"
+                "    print('FAIL beta: expected 1, got 2')\n"
+                f"    print({summary!r})\n")
+
+    p = tempfile.mktemp(suffix=".py")
+    open(p, "w").write(selftest_src("PASS=2 | FAIL=0"))
+    verdict, fb = h.channel_selftest(p, cfg)
+    os.unlink(p)
+    j = "\n".join(fb)
+    check("v0602:rigged-summary-still-fails", verdict == "fail", verdict)
+    check("v0602:rigged-summary-mismatch-named",
+          "SUMMARY MISMATCH: your summary line says PASS=2 | FAIL=0" in j
+          and "1 PASS lines and 1 FAIL lines" in j,
+          "the rigging must be named, with the real observed counts")
+    check("v0602:rigged-summary-not-endorsed",
+          not any(ln.startswith("SUMMARY: PASS=2") for ln in fb),
+          "the harness must never echo a rigged summary as its own")
+
+    p = tempfile.mktemp(suffix=".py")
+    open(p, "w").write(selftest_src("PASS=1 | FAIL=1"))
+    verdict, fb = h.channel_selftest(p, cfg)
+    os.unlink(p)
+    j = "\n".join(fb)
+    check("v0602:honest-summary-echoed",
+          verdict == "fail" and "SUMMARY: PASS=1 | FAIL=1" in j
+          and "SUMMARY MISMATCH" not in j,
+          "an honest summary next to FAIL lines keeps its plain echo")
+
+    # -- 2. junk server_ctx is named, server still starts --------
+    from localcoder.server import start_server, stop_server
+    with tempfile.TemporaryDirectory(prefix="lcs62-") as td:
+        gguf = os.path.join(td, "model.gguf")
+        with open(gguf, "wb") as f:
+            f.write(b"GGUF magic")
+        port = 18300
+        binp = os.path.join(td, "fake62")
+        _fake_server_bin(binp, "healthy", port)
+        logs = []
+        c = dict(cfg, server_binary=binp, server_model_path=gguf,
+                 server_port=port, server_start_timeout_s=8,
+                 server_cpu_only=True, server_ctx="junk-ctx")
+        try:
+            hnd = start_server(c, logs.append)
+            jj = "\n".join(logs)
+            check("v0602:junk-ctx-named",
+                  "server_ctx 'junk-ctx' is not a number" in jj
+                  and "WITHOUT --ctx-size" in jj,
+                  jj[-200:])
+            check("v0602:junk-ctx-still-starts",
+                  hnd is not None and not hnd.external
+                  and hnd.alive(),
+                  "a named setting is degraded honestly, not a refusal")
+        finally:
+            if "hnd" in dir() and hnd is not None:
+                stop_server(hnd)
+
+    # -- 3. version pin (newest fixture owns the exact pin) -------
+    check("v0602:version-bumped", h.APP_VERSION == "0.6.2",
           h.APP_VERSION)
 
 
