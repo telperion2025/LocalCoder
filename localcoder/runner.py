@@ -607,6 +607,17 @@ class HarnessRun(threading.Thread):
         last_code = None  # last artifact sent to verification
         rounds = int(cfg["round_cap"])
         agent_mode = bool(cfg.get("agent_mode"))
+        # v0.6.0: discussion mode — an ungraded lane. The mode changes
+        # what the HARNESS does with the reply, never what the model is
+        # asked to do: no system-prompt regime switch to comply with.
+        # Identity guard, run log, watchdogs, STOP and reply evidence
+        # all stay; the lint/self-test channels and the artifact
+        # contract are skipped for the whole run.
+        discussion = bool(cfg.get("discussion_mode"))
+        if discussion:
+            self.log("DISCUSSION MODE — ungraded: lint and self-test "
+                     "channels are skipped, no artifact is demanded, "
+                     "the reply is saved as round-N-reply.txt.")
         if agent_mode:
             self.ws_dir = os.path.join(run_dir, "ws")
             os.makedirs(self.ws_dir, exist_ok=True)
@@ -645,6 +656,16 @@ class HarnessRun(threading.Thread):
                              f"could not be saved: {exc}")
                 self._persist_transcript(round_no, _transcript)
                 last_prompt = getattr(self, "_phase_peak", 0)
+                if discussion:
+                    # v0.6.0: ungraded lane. A code block is evidence
+                    # of regime mixing and is NAMED, never graded.
+                    if extract_code_block(content):
+                        self.log("NOTE: discussion run produced a code "
+                                 "block — not graded (discussion mode).")
+                    self.log(f"DISCUSSION COMPLETE at round {round_no} "
+                             "— ungraded. Reply saved as "
+                             f"round-{round_no}-reply.txt.")
+                    return
                 # v0.5 (GitHub integration): when the agent cloned a
                 # repo this round, the artifact lives INSIDE it —
                 # repo/<target>, not the bare workspace. Named in the
@@ -755,6 +776,26 @@ class HarnessRun(threading.Thread):
                          f"{usage.get('completion_tokens', 0)} out tokens")
                 self.log(self._ctx_line(
                     cfg, in_tok + int(usage.get("completion_tokens", 0))))
+                if discussion:
+                    # v0.6.0: ungraded lane. Normal mode never
+                    # persisted a successful reply (v0.4.23 added
+                    # that for agent mode only) — a discussion run
+                    # exists FOR the reply, so it is saved every
+                    # time, and a code block is named, never graded.
+                    try:
+                        self.write(f"round-{round_no}-reply.txt",
+                                   (content or "(no content in reply)")
+                                   + "\n")
+                    except OSError as exc:
+                        self.log(f"WARNING: reply for round {round_no} "
+                                 f"could not be saved: {exc}")
+                    if extract_code_block(content):
+                        self.log("NOTE: discussion run produced a code "
+                                 "block — not graded (discussion mode).")
+                    self.log(f"DISCUSSION COMPLETE at round {round_no} "
+                             "— ungraded. Reply saved as "
+                             f"round-{round_no}-reply.txt.")
+                    return
                 code = extract_code_block(content)
                 if not code:
                     self.log("EXTRACTION FAIL: no ```python code block in "

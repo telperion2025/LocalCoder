@@ -43,6 +43,10 @@ SETTINGS_FIELDS = [
      "int", "compile-check watchdog bound"),
     ("Rounds", "self_test_arg", "Self-test argument",
      "str", "the argv guard the self-test hides behind"),
+    ("Rounds", "discussion_mode", "Discussion mode",
+     "bool", "ungraded round: no artifact demanded, lint/self-test "
+     "skipped, the reply saved as round-N-reply.txt; a code block in "
+     "the reply is logged, never graded"),
     ("Rounds", "python_bin", "Python binary",
      "path", "interpreter used for lint and self-test"),
     ("Rounds", "doc_char_budget", "Doc char budget",

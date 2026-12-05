@@ -4,7 +4,7 @@ import os
 import sys
 
 APP_NAME = "LocalCoder"
-APP_VERSION = "0.5.1"
+APP_VERSION = "0.6.0"
 
 # --------------------------------------------------------------------------
 # Config
@@ -27,6 +27,11 @@ DEFAULT_CONFIG = {
     "runs_dir": os.path.expanduser("~/vibe-harness-runs"),
     # --- agent mode (v0.2, OpenCode-inspired tool use) ---
     "agent_mode": False,
+    # v0.6.0: discussion mode — an ungraded round. The harness skips
+    # the lint and self-test channels, does not demand an artifact,
+    # saves the reply as round-N-reply.txt, and ends the run. A code
+    # block in the reply is logged, never graded.
+    "discussion_mode": False,
     "agent_max_tool_calls": 12,     # per round, not per run
     "agent_tool_timeout_s": 30,     # per run_command tool call
     "agent_phase_timeout_s": 900,   # wall clock for one round's tool phase

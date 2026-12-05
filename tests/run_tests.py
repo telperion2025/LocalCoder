@@ -452,6 +452,7 @@ def main():
     test_v0425_fixes(cfg)
     test_v0500_fixes(cfg)
     test_v0501_fixes(cfg)
+    test_v0600_discussion(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -3589,8 +3590,134 @@ exit 0
           in j,
           "the model must learn its file landed in the wrong place")
 
-    # -- 4. version pin (newest fixture owns the exact pin) ------
-    check("v0501:version-bumped", h.APP_VERSION == "0.5.1",
+    # -- 4. version pin (the exact pin moves to the newest fixture) --
+    check("v0501:version-at-least-0501",
+          tuple(int(x) for x in h.APP_VERSION.split(".")[:3]) >= (0, 5, 1),
+          h.APP_VERSION)
+
+
+def test_v0600_discussion(cfg):
+    """v0.6.0: discussion mode — an ungraded lane. The mode changes what
+    the HARNESS does with the reply, never what the model is asked to
+    do (no system-prompt regime switch to comply with). Lint and
+    self-test channels are skipped, no artifact is demanded, a missing
+    code block is expected rather than an EXTRACTION FAIL, the reply is
+    saved as round-N-reply.txt in BOTH modes (normal mode never
+    persisted successful replies before), a code block in the reply is
+    NAMED as regime mixing and never graded, and the run ends at its
+    first completed round (there is no failure feedback to re-round
+    on). Identity guard, run log, STOP and watchdogs all stay."""
+    print("v0.6.0 discussion mode")
+
+    # 1. config default: present and OFF (never force a regime on an
+    #    existing operator)
+    check("v0600:config-default-off",
+          h.DEFAULT_CONFIG.get("discussion_mode") is False,
+          h.DEFAULT_CONFIG.get("discussion_mode"))
+
+    def discussion_run(overrides, reply, calls=None):
+        """Scripted discussion run: fake transport both channels,
+        restored in finally; returns (joined_log, run_dir)."""
+        scfg = dict(cfg, discussion_mode=True, round_cap=3,
+                    runs_dir=tempfile.mkdtemp(prefix="lcruns60-"),
+                    context_window=8192, chat_timeout_s=30)
+        scfg.update(overrides)
+        rlogs = []
+        run = h.HarnessRun(scfg, "Discuss the harness design.", "",
+                           rlogs.append, lambda: None)
+        real_chat, real_ident = h.transport.chat, h.transport.check_identity
+        served = list(calls or [{"content": reply, "tool_calls": []}])
+        it = iter(served)
+
+        def fake_chat(c, messages, timeout_s, tools=None):
+            item = next(it, served[-1])
+            return (item["content"],
+                    {"prompt_tokens": 100, "completion_tokens": 40},
+                    item["tool_calls"])
+        h.transport.chat = fake_chat
+        h.transport.check_identity = lambda c, timeout_s=10: (True, "")
+        try:
+            run.run()
+        except Exception as exc:            # noqa: BLE001
+            check("v0600:scripted-run-no-crash", False,
+                  f"run crashed: {type(exc).__name__}: {exc}")
+        finally:
+            h.transport.chat = real_chat
+            h.transport.check_identity = real_ident
+        j = "\n".join(rlogs)
+        run_dir = ""
+        for ln in rlogs:
+            if "run directory: " in ln:
+                run_dir = ln.split("run directory: ", 1)[1]
+        return j, run_dir
+
+    # 2. normal mode, prose reply: the happy path of the lane
+    PROSE = ("The git_push tool runs only when a repo is set and the "
+             "run is not offline; the token rides a per-invocation "
+             "http header, never the checkout.")
+    j, run_dir = discussion_run({}, PROSE)
+    check("v0600:scripted-run-no-crash", "run refused" not in j, j[:200])
+    check("v0600:normal-banner",
+          "DISCUSSION MODE — ungraded" in j,
+          "the operator must see which regime the run is in")
+    check("v0600:normal-complete",
+          "DISCUSSION COMPLETE at round 1 — ungraded" in j, j[-200:])
+    check("v0600:normal-not-graded",
+          "EXTRACTION FAIL" not in j and "RUN CLEAN" not in j
+          and "LINT" not in j,
+          "no artifact demand, no lint, no verdict — an ungraded lane")
+    check("v0600:normal-single-round",
+          "ROUND 2" not in j,
+          "nothing to re-round on: the run must end at round 1")
+    rpath = os.path.join(run_dir, "round-1-reply.txt")
+    saved = os.path.exists(rpath) and "http header" in open(
+        rpath, encoding="utf-8").read()
+    check("v0600:normal-reply-persisted", bool(saved),
+          f"the reply is the deliverable of the lane: {rpath}")
+
+    # 3. normal mode, code block in the reply: regime mixing is
+    #    NAMED, never graded (no silent regime blend)
+    PROG = ("```python\nimport sys\n"
+            "if '--self-test' in sys.argv:\n"
+            "    print('PASS alpha')\n"
+            "    print('PASS=1 | FAIL=0')\n"
+            "print('done')\n```\n")
+    j, _rd = discussion_run({}, PROG)
+    check("v0600:code-block-named",
+          "produced a code block — not graded" in j, j[-200:])
+    check("v0600:code-block-not-graded",
+          "RUN CLEAN" not in j and "LINT" not in j
+          and "EXTRACTION FAIL" not in j,
+          "a code block never flips the lane back into grading")
+
+    # 4. agent mode: same lane contract through the tool phase
+    j, run_dir = discussion_run(
+        {"agent_mode": True, "agent_max_tool_calls": 8,
+         "agent_phase_timeout_s": 60, "agent_tool_timeout_s": 20},
+        PROSE)
+    check("v0600:agent-complete",
+          "DISCUSSION COMPLETE at round 1 — ungraded" in j, j[-200:])
+    check("v0600:agent-not-graded",
+          "EXTRACTION FAIL" not in j and "RUN CLEAN" not in j,
+          "agent lane is ungraded too; tools stay available")
+    rpath = os.path.join(run_dir, "round-1-reply.txt")
+    saved = os.path.exists(rpath) and "http header" in open(
+        rpath, encoding="utf-8").read()
+    check("v0600:agent-reply-persisted", bool(saved),
+          f"agent-mode reply evidence: {rpath}")
+
+    # 5. GUI setting row (tkinter is unavailable in CI; source check
+    #    per the v0425 convention: strip f-strings and quotes FIRST,
+    #    then whitespace-normalize)
+    gsrc = open(os.path.join(
+        ROOT, "localcoder", "gui.py")).read()
+    gsrc = " ".join(gsrc.replace('f"', "").replace('"', "").split())
+    check("v0600:gui-setting-present",
+          "Discussion mode" in gsrc and "discussion_mode" in gsrc,
+          "a regime toggle the operator cannot set is not a feature")
+
+    # 6. version pin (newest fixture owns the exact pin)
+    check("v0600:version-bumped", h.APP_VERSION == "0.6.0",
           h.APP_VERSION)
 
 

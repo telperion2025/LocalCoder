@@ -166,7 +166,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.5.1 (GitHub integration + review cycle: token scrub, repo normalization; 335-check battery).
+its own project home. Version: v0.6.0 (GitHub integration + review cycles + discussion mode; 349-check battery).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -436,6 +436,30 @@ v0.4.14 (Settings dialog + menubar):
   logs the clamp and still dies with the named phase-timeout message;
   each guard was mutation-tested (registry minus one key, handler
   rename, clamp-line removal — each a named FAIL).
+
+v0.6.0 (discussion mode):
+- New discussion_mode setting (Settings → Rounds, default off): an
+  ungraded round for design discussion with the local model. The
+  harness skips the lint and self-test channels, does not demand an
+  artifact, and ends the run at its first completed round (there is
+  no failure feedback to re-round on). Identity guard, run log, STOP,
+  watchdogs and context meter all stay.
+- The reply is saved as round-N-reply.txt in BOTH modes (normal mode
+  never persisted successful replies before v0.4.23's agent-mode
+  addition) — a discussion run exists for the reply, and it is the
+  evidence file for diagnosing near-empty replies.
+- A ```python code block in the reply is logged ("produced a code
+  block — not graded"), never graded — no silent regime mixing. The
+  mode changes what the harness does with the reply, never what the
+  model is asked to do: there is no system-prompt regime switch to
+  comply with.
+- A run in discussion mode is tagged in the log ("DISCUSSION MODE —
+  ungraded") so graded history stays separable.
+- Battery: 349 checks (14 new v0600 fixtures: prose run, code-block
+  naming, agent-mode lane, reply persistence both modes, single-round
+  contract, GUI setting, version pin). Mutations verified: each
+  discussion gate disabled, and the reply-write removed, each produce
+  their named FAILs.
 
 v0.5.1 (review cycle — 10 passes over v0.5.0, 3 fixes):
 - Ten passes: baseline battery (327 green), AST lint (clean), token-
