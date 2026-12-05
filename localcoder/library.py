@@ -49,20 +49,38 @@ def _extract_epub(path):
         return None, f"cannot parse {path}: {exc}"
 
 
+def _sanitize(text):
+    """Drop unpaired surrogate codepoints. pypdf can extract lone
+    UTF-16 surrogates from math-heavy PDFs (CID-font glyph fragments);
+    a str can hold them in memory, but the sqlite utf-8 boundary
+    raises UnicodeEncodeError('surrogates not allowed') and one bad
+    book would otherwise kill the whole build. Replaced with U+FFFD,
+    never a crash."""
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
 def extract_text(path):
     ext = os.path.splitext(path)[1].lower()
     try:
         if ext == ".pdf":
-            return _extract_pdf(path)
-        if ext == ".epub":
-            return _extract_epub(path)
-        if ext in (".htm", ".html"):
+            text, err = _extract_pdf(path)
+        elif ext == ".epub":
+            text, err = _extract_epub(path)
+        elif ext in (".htm", ".html"):
             with open(path, "r", encoding="utf-8",
                       errors="replace") as f:
-                return _strip_html(f.read()), None
-        with open(path, "r", encoding="utf-8",
-                  errors="replace") as f:
-            return f.read(), None
+                text, err = _strip_html(f.read()), None
+        else:
+            with open(path, "r", encoding="utf-8",
+                      errors="replace") as f:
+                text, err = f.read(), None
+        if err is None and text is not None:
+            text = _sanitize(text)
+        return text, err
     except OSError as exc:
         return None, f"cannot read {path}: {exc}"
 
@@ -144,23 +162,31 @@ def build_index(corpus_dir, db_path, log_fn=None):
                 continue
             full = os.path.join(dirpath, fn)
             log(f"indexing {os.path.relpath(full, corpus_dir)}")
-            text, err = extract_text(full)
-            if err:
-                skipped.append(f"{fn}: {err}")
-                log(f"  SKIPPED — {err}")
-                continue
-            if not text.strip():
-                skipped.append(f"{fn}: no extractable text")
-                log("  SKIPPED — no extractable text")
-                continue
-            pieces = chunk_text(text)
-            for i, (off, piece) in enumerate(pieces):
-                db.execute("INSERT INTO chunks_new(book, path, idx,"
-                           " offset, text) VALUES (?, ?, ?, ?, ?)",
-                           (fn, full, i, off, piece))
-            books += 1
-            chunks += len(pieces)
-            log(f"  indexed ({len(pieces)} chunks)")
+            try:
+                text, err = extract_text(full)
+                if err:
+                    skipped.append(f"{fn}: {err}")
+                    log(f"  SKIPPED — {err}")
+                    continue
+                if not text.strip():
+                    skipped.append(f"{fn}: no extractable text")
+                    log("  SKIPPED — no extractable text")
+                    continue
+                pieces = chunk_text(text)
+                for i, (off, piece) in enumerate(pieces):
+                    db.execute("INSERT INTO chunks_new(book, path, idx,"
+                               " offset, text) VALUES (?, ?, ?, ?, ?)",
+                               (fn, full, i, off, piece))
+                books += 1
+                chunks += len(pieces)
+                log(f"  indexed ({len(pieces)} chunks)")
+            except Exception as exc:  # one bad book is a named skip,
+                # never an INDEX FAILED that kills the whole build
+                db.execute("DELETE FROM chunks_new WHERE path = ?",
+                           (full,))
+                msg = _sanitize(f"{type(exc).__name__}: {exc}")
+                skipped.append(f"{fn}: indexing error: {msg}")
+                log(f"  SKIPPED — indexing error: {msg}")
     # atomic swap: other connections see the old table right up to
     # the commit, then the new one
     had_old = db.execute(

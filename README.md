@@ -166,7 +166,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.6.3 (GitHub integration + review cycles + discussion mode; 363-check battery).
+its own project home. Version: v0.6.4 (GitHub integration + review cycles + discussion mode; 371-check battery).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -436,6 +436,22 @@ v0.4.14 (Settings dialog + menubar):
   logs the clamp and still dies with the named phase-timeout message;
   each guard was mutation-tested (registry minus one key, handler
   rename, clamp-line removal — each a named FAIL).
+
+v0.6.4 (live-corpus fix — first real library build):
+- First live index build over a real book tree died: pypdf extracted
+  lone UTF-16 surrogates from a math-heavy PDF (CID-font glyph
+  fragments) and the sqlite utf-8 boundary raised
+  UnicodeEncodeError('surrogates not allowed') — and with no per-file
+  guard, ONE bad book aborted the whole build with INDEX FAILED.
+- Fix 1: _sanitize() strips unpaired surrogates at the extract_text
+  choke point (replaced with U+FFFD); every stored chunk encodes to
+  utf-8 by construction.
+- Fix 2: one book's indexing error is now a named SKIPPED (error class
+  + message in the run log and the skipped list), the book's partial
+  rows are deleted (no silent half-book), and the build finishes.
+- Battery: 371 checks (8 new v0604 fixtures; both fixes
+  mutation-verified — sanitizer and per-file guard each revert to
+  named FAILs).
 
 v0.6.3 (review cycle — 10 passes over v0.6.2, 1 fix):
 - Ten passes: refetch + baseline (359 green), tools.py full read

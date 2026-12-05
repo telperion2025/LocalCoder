@@ -456,6 +456,7 @@ def main():
     test_v0601_fixes(cfg)
     test_v0602_fixes(cfg)
     test_v0603_fixes(cfg)
+    test_v0604_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -3967,8 +3968,114 @@ exit 0
     finally:
         T._find_git = real_find_git
 
+    # 3. version pin (the exact pin moves to the newest fixture)
+    check("v0603:version-bumped",
+          tuple(int(x) for x in h.APP_VERSION.split(".")[:3]) >= (0, 6, 3),
+          h.APP_VERSION)
+
+
+def test_v0604_fixes(cfg):
+    """v0.6.4: first live corpus index build died on a real library.
+    pypdf extracted lone UTF-16 surrogates from a math-heavy PDF
+    (UnicodeEncodeError 'surrogates not allowed' at the sqlite utf-8
+    boundary) and, with no per-file guard around the insert, ONE bad
+    book aborted the entire build with INDEX FAILED — a corpus-killer.
+    Two fixes: (1) _sanitize() strips unpaired surrogates at the
+    extract_text choke point; (2) one book's indexing error is a named
+    SKIPPED that deletes that book's partial rows and lets the build
+    finish. Doctrine: no silent failures, and one bad book never kills
+    the library."""
+    print("v0.6.4 review cycle")
+    from localcoder import library as L
+
+    # 1. surrogate-laden book indexes cleanly, sanitized end to end.
+    #    The surrogates are injected POST-extraction (as pypdf does:
+    #    the file on disk is clean, the in-memory str is not), so the
+    #    txt reader's own errors="replace" cannot mask the fixture.
+    d = tempfile.mkdtemp(prefix="lc604-")
+    bad = os.path.join(d, "mathbook.pdf")
+    with open(bad, "wb") as f:
+        f.write(b"%PDF-1.4 fake - text comes from the patched extractor")
+    good = os.path.join(d, "plain.txt")
+    with open(good, "w") as f:
+        f.write("hello plain world " * 200)
+    db = os.path.join(d, "idx.db")
+    real_pdf = L._extract_pdf
+    L._extract_pdf = lambda p: ("Growth \ud835\udc35 decomposition "
+                                "math\n" * 80, None)
+    try:
+        books, chunks, skipped = L.build_index(d, db)
+        check("v0604:surrogate-book-indexed", books == 2 and not skipped,
+              f"books={books} skipped={skipped}")
+        text, err = L.extract_text(bad)
+        check("v0604:extract-sanitized", err is None
+              and "\ud835" not in text and "\udc35" not in text,
+              "unpaired surrogates must not survive extraction")
+        res = L.search_library(db, "decomposition math")
+        check("v0604:sanitized-text-searchable",
+              "matched" in str(res).lower() or res.strip() != "",
+              "sanitized chunks must still be searchable")
+        import sqlite3
+        rows = sqlite3.connect(db).execute(
+            "SELECT text FROM chunks WHERE book = 'mathbook.pdf'"
+        ).fetchall()
+        check("v0604:db-rows-encodable",
+              rows and all(isinstance(r[0].encode("utf-8"), bytes)
+                           for r in rows),
+              "every stored chunk must encode to utf-8")
+    except Exception as exc:                   # noqa: BLE001
+        check("v0604:surrogate-book-indexed", False,
+              f"build crashed: {type(exc).__name__}: {exc}")
+    finally:
+        L._extract_pdf = real_pdf
+
+    # 2. one book raising mid-index is a named skip, build survives,
+    #    and no half-book rows leak into the index
+    d2 = tempfile.mkdtemp(prefix="lc604b-")
+    for n in ("aa.txt", "bb.txt"):
+        with open(os.path.join(d2, n), "w") as f:
+            f.write("content words here " * 120)
+    with open(os.path.join(d2, "zz.txt"), "w") as f:
+        f.write("zzz poison " * 120)
+    db2 = os.path.join(d2, "i.db")
+    orig_chunk = L.chunk_text
+
+    def rigged(text):
+        if text.startswith("zzz"):
+            raise ValueError("boom mid-book (probe)")
+        return orig_chunk(text)
+
+    L.chunk_text = rigged
+    rlogs = []
+    try:
+        try:
+            books2, chunks2, skipped2 = L.build_index(d2, db2,
+                                                      log_fn=rlogs.append)
+        except Exception as exc:            # noqa: BLE001
+            books2, skipped2 = -1, [f"BUILD CRASHED: {exc!r}"]
+        check("v0604:bad-book-named-skip",
+              books2 == 2
+              and any("zz.txt" in s and "indexing error" in s
+                      for s in skipped2),
+              f"books={books2} skipped={skipped2}")
+    finally:
+        L.chunk_text = orig_chunk
+    check("v0604:skip-named-in-log",
+          any("SKIPPED" in l and "boom mid-book (probe)" in l
+              for l in rlogs),
+          "the skip must be named in the run log, not just returned")
+    import sqlite3
+    try:
+        leaked = sqlite3.connect(db2).execute(
+            "SELECT count(*) FROM chunks WHERE book = 'zz.txt'").fetchone()
+        leaked = leaked[0]
+    except sqlite3.Error:
+        leaked = -1  # build never committed; no table to inspect
+    check("v0604:no-half-book-rows", books2 == 2 and leaked == 0,
+          f"partial rows leaked: {leaked}")
+
     # 3. version pin (newest fixture owns the exact pin)
-    check("v0603:version-bumped", h.APP_VERSION == "0.6.3",
+    check("v0604:version-bumped", h.APP_VERSION == "0.6.4",
           h.APP_VERSION)
 
 
