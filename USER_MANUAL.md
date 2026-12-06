@@ -5,7 +5,7 @@ coding harness for local LLMs. Companion to README.md (which covers
 the design doctrine and the full change log). This manual is about
 *driving the app*.
 
-**Version:** 0.6.4
+**Version:** 0.6.5
 
 ---
 
@@ -91,9 +91,14 @@ with a named error — the GUI never wedges. The artifact is
 `ws/program.py` (fallback: the reply's code block, named in the log
 when used).
 
-### Discussion mode (Settings → Rounds → Discussion mode)
+### Discussion mode (💬 Discussion button, or Settings → Rounds as the default)
 
-An ungraded lane for talking to the model: nothing is linted,
+The toolbar **💬 Discussion** button starts an ungraded run of the
+brief as-is — a per-run override: the saved Discussion mode setting
+(and ~/.localcoder.json) is untouched, and the override is named in
+the run log. (The Settings → Rounds checkbox still exists if you
+want discussion as your default lane.) An ungraded lane for talking
+to the model: nothing is linted,
 tested, graded, or extracted; the reply is saved verbatim as
 `round-N-reply.txt` in the run directory (in both modes — the
 evidence lane). The run is banner-tagged "DISCUSSION MODE —
@@ -114,7 +119,9 @@ questions, tradeoffs, disagreement probing.
 | Agent (tools) | Agent mode on/off |
 | Temp | Generation temperature (0.2 is a good default) |
 | Check server | Identity guard + reachability probe |
-| ▶ Run / ■ Stop | Start a run / abandon mid-generation (2 s, transcript kept) |
+| ▶ Generate | Start a graded run (lint + self-test channels) |
+| 💬 Discussion | Start an ungraded discussion run — same gates, same Stop, this run only |
+| ■ Stop | Abandon the live run (Generate or Discussion), 2 s, transcript kept |
 | Network + Fetch allowlist | Network policy (§7) |
 | Library + Build index | Corpus indexing (§8) |
 | Server row | GGUF path, port, CPU only, Start/Stop, status |
@@ -286,4 +293,4 @@ Regression battery (no server, no display needed):
 python3 tests/run_tests.py
 ```
 
-371 checks; CI runs it on every push (ubuntu + macOS).
+382 checks; CI runs it on every push (ubuntu + macOS).

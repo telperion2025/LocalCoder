@@ -70,9 +70,11 @@ LocalCoder only kills servers it started — an external server on the
 port is detected, used, and left alive on quit (a warning names it
 if it lingers).
 
-## Discussion mode (v0.6)
+## Discussion mode (v0.6, v0.6.5)
 
-Settings → Rounds → Discussion mode: an ungraded lane. No lint, no
+The toolbar 💬 Discussion button (Settings → Rounds → Discussion mode
+remains the persistent default): an ungraded lane. The button is a
+per-run override — the saved setting is never flipped silently. No lint, no
 self-test, nothing graded; the reply is saved verbatim as
 round-N-reply.txt (both modes); a code block in the reply is named,
 never graded; the run is banner-tagged and ends after round 1.
@@ -125,7 +127,7 @@ material is ever sent to the network.
 python3 tests/run_tests.py
 ```
 
-A 371-check regression battery: channel fixtures (clean, honest-fail,
+A 382-check regression battery: channel fixtures (clean, honest-fail,
 rigged, summary-mismatch, crash, hang, literal placeholders), tool
 confinement and budget refusal, scripted end-to-end agent runs, and
 the network policy (denylist naming, allowlist semantics, offline
@@ -204,7 +206,7 @@ localcoder/
   library.py               local FTS5 library index + search
   runner.py                HarnessRun: rounds, agent phase, pipeline
   gui.py                   tkinter interface (only imported by the launcher)
-tests/run_tests.py         371-check regression battery (headless)
+tests/run_tests.py         382-check regression battery (headless)
 USER_MANUAL.md             task-oriented user guide (driving the app)
 .github/workflows/tests.yml CI: the battery on ubuntu + macOS runners
 ```
@@ -216,7 +218,7 @@ display. The GUI is imported only by the launcher.
 ## Provenance
 
 Developed in the CodingEfforts repo (vibe-code-harness/); LocalCoder is
-its own project home. Version: v0.6.4 (GitHub integration + review cycles + discussion mode; 371-check battery).
+its own project home. Version: v0.6.5 (GitHub integration + review cycles + discussion mode; 382-check battery).
 
 v0.4.1 (2026-12-03 review fixes):
 - search_library quotes every query token as an FTS5 phrase, so natural
@@ -486,6 +488,21 @@ v0.4.14 (Settings dialog + menubar):
   logs the clamp and still dies with the named phase-timeout message;
   each guard was mutation-tested (registry minus one key, handler
   rename, clamp-line removal — each a named FAIL).
+
+v0.6.5 (UI redesign, user directive):
+- Discussion mode was reachable only via Settings → Rounds — a mode
+  you cannot start on impulse is a mode you never use. Directives
+  implemented: a 💬 Discussion button beside the run button; Run
+  renamed ▶ Generate (toolbar + menu); ■ Stop shared by both.
+- The Discussion button is a PER-RUN override: the run's config copy
+  gets discussion_mode=True; the saved setting and ~/.localcoder.json
+  are untouched — no silent regime flip — and the override is named
+  in the run log. Both start buttons disable during a run and
+  re-enable on done.
+- Battery: 382 checks (11 new v0605 fixtures: labels, wiring, per-run
+  override, no-persisted-flip, shared Stop, config-copy discussion
+  run end-to-end, delegation shape, version pin; v0414 menu pin
+  updated to the renamed labels; v0604 pin relaxed to floor).
 
 v0.6.4 (live-corpus fix — first real library build):
 - First live index build over a real book tree died: pypdf extracted

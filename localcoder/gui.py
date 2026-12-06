@@ -175,11 +175,15 @@ class HarnessUI:
 
         ttk.Button(bar, text="Check server", command=self.on_check
                    ).grid(row=0, column=11, padx=(0, 5))
-        self.btn_run = ttk.Button(bar, text="▶ Run", command=self.on_run)
+        self.btn_run = ttk.Button(bar, text="▶ Generate",
+                                  command=self.on_run)
         self.btn_run.grid(row=0, column=12)
+        self.btn_discussion = ttk.Button(bar, text="💬 Discussion",
+                                         command=self.on_discussion)
+        self.btn_discussion.grid(row=0, column=13, padx=(4, 0))
         self.btn_stop = ttk.Button(bar, text="■ Stop", command=self.on_stop,
                                    state=tk.DISABLED)
-        self.btn_stop.grid(row=0, column=13, sticky="e")
+        self.btn_stop.grid(row=0, column=14, sticky="e")
 
         # Row 1: network policy (v0.3)
         ttk.Label(bar, text="Network:").grid(row=1, column=0,
@@ -293,8 +297,9 @@ class HarnessUI:
         self.menubar.add_cascade(label="Edit", menu=m_edit)
 
         m_run = tk.Menu(self.menubar, tearoff=0)
-        m_run.add_command(label="Run", command=self.on_run,
+        m_run.add_command(label="Generate", command=self.on_run,
                           accelerator="Cmd-R")
+        m_run.add_command(label="Discussion", command=self.on_discussion)
         m_run.add_command(label="Stop", command=self.on_stop,
                           accelerator="Cmd-.")
         m_run.add_separator()
@@ -868,7 +873,7 @@ class HarnessUI:
                           "~/.localcoder.json (unwritable?). "
                           "Settings apply to this session only.")
 
-    def on_run(self):
+    def on_run(self, discussion=False):
         brief = self.brief_txt.get("1.0", "end").strip()
         if not brief:
             messagebox.showwarning(APP_NAME, "Write a brief first.")
@@ -884,13 +889,28 @@ class HarnessUI:
                           "progress; search_library may error until it "
                           "finishes. Waiting is safer.")
         self._collect_cfg()
+        run_cfg = dict(self.cfg)
+        if discussion:
+            # The Discussion button is a PER-RUN override: the run is
+            # ungraded, and the saved Settings checkbox keeps its own
+            # value — no silent regime flip in the persisted config.
+            run_cfg["discussion_mode"] = True
+            self.log_line("DISCUSSION run requested — this run is "
+                          "ungraded; the saved Discussion mode setting "
+                          "is unchanged.")
         doc_material = "\n".join(t for _, t in self.docs)
-        self.run = HarnessRun(dict(self.cfg), brief, doc_material,
+        self.run = HarnessRun(run_cfg, brief, doc_material,
                               self.ui_queue.put, self._on_done)
         self.btn_run.config(state=tk.DISABLED)
+        self.btn_discussion.config(state=tk.DISABLED)
         self.btn_stop.config(state=tk.NORMAL)
         self.var_status.set("running")
         self.run.start()
+
+    def on_discussion(self):
+        # Same gates, same Stop, same evidence lane — only the grading
+        # regime differs, and only for this run.
+        self.on_run(discussion=True)
 
     def on_stop(self):
         if self.run:
@@ -902,6 +922,7 @@ class HarnessUI:
     def _on_done(self):
         def done():
             self.btn_run.config(state=tk.NORMAL)
+            self.btn_discussion.config(state=tk.NORMAL)
             self.btn_stop.config(state=tk.DISABLED)
             self.var_status.set("idle")
         self.root.after(0, done)

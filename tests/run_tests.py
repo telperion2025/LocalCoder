@@ -457,6 +457,7 @@ def main():
     test_v0602_fixes(cfg)
     test_v0603_fixes(cfg)
     test_v0604_fixes(cfg)
+    test_v0605_fixes(cfg)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAIL:
         print("FAILED:", ", ".join(FAILURES))
@@ -2010,7 +2011,9 @@ def test_v0414_fixes(cfg):
               'command=self._on_close',
               'm_file.add_command(label="Import document…", '
               'command=self.on_import',
-              'm_run.add_command(label="Run", command=self.on_run',
+              'm_run.add_command(label="Generate", command=self.on_run',
+              'm_run.add_command(label="Discussion", '
+              'command=self.on_discussion',
               'm_run.add_command(label="Stop", command=self.on_stop',
               'm_run.add_command(label="Check server", '
               'command=self.on_check',
@@ -4074,8 +4077,106 @@ def test_v0604_fixes(cfg):
     check("v0604:no-half-book-rows", books2 == 2 and leaked == 0,
           f"partial rows leaked: {leaked}")
 
-    # 3. version pin (newest fixture owns the exact pin)
-    check("v0604:version-bumped", h.APP_VERSION == "0.6.4",
+    # 3. version pin (the exact pin moves to the newest fixture)
+    check("v0604:version-bumped",
+          tuple(int(x) for x in h.APP_VERSION.split(".")[:3]) >= (0, 6, 4),
+          h.APP_VERSION)
+
+
+def test_v0605_fixes(cfg):
+    """v0.6.5: UI redesign per user directive. Discussion mode was
+    reachable only via Settings → Rounds — a mode you cannot start
+    on impulse is a mode you never use. Directives: a Discussion
+    button beside the run button; Run renamed Generate; Stop shared
+    by both. Design decisions: the Discussion button is a PER-RUN
+    override (the run config copy gets discussion_mode=True; the
+    saved Settings checkbox and ~/.localcoder.json are untouched —
+    no silent regime flip); the override is NAMED in the run log;
+    both start buttons disable during a run and re-enable on done."""
+    print("v0.6.5 review cycle")
+    gpath = os.path.join(ROOT, "localcoder", "gui.py")
+    gsrc = open(gpath).read()
+    flat = " ".join(gsrc.replace('f"', "").replace('"', "").split())
+
+    # 1. the renames and the new button, in the toolbar source
+    check("v0605:generate-label",
+          'text="▶ Generate"' in gsrc and "▶ Run" not in gsrc,
+          "Run must be renamed Generate in the toolbar")
+    check("v0605:discussion-button",
+          'text="💬 Discussion"' in gsrc
+          and "command=self.on_discussion" in gsrc
+          and "def on_discussion" in gsrc,
+          "a Discussion button wired to its own handler")
+    check("v0605:stop-shared",
+          "command=self.on_stop" in gsrc
+          and "btn_stop" in gsrc
+          and "self.run.stop()" in gsrc,
+          "Stop applies to whichever run is live (single run thread)")
+
+    # 2. per-run override, not a persisted flip: the override lands on
+    #    the HarnessRun config copy, never on self.cfg, and is named
+    check("v0605:per-run-override",
+          'run_cfg["discussion_mode"] = True' in gsrc
+          and "run_cfg = dict(self.cfg)" in gsrc
+          and "HarnessRun(run_cfg" in gsrc,
+          "the discussion flag must land on the run's config copy, "
+          "not the saved config")
+    check("v0605:override-named",
+          "DISCUSSION run requested" in gsrc,
+          "the per-run override is named in the run log")
+    check("v0605:no-persisted-flip",
+          'self.cfg["discussion_mode"]' not in gsrc,
+          "the Discussion button must never write the flag into the "
+          "persisted config")
+
+    # 3. both start buttons gate together (disable during a run,
+    #    re-enable on done)
+    check("v0605:both-buttons-disable",
+          "self.btn_discussion.config(state=tk.DISABLED)" in gsrc,
+          "a live run must disable the Discussion button too")
+    check("v0605:both-buttons-reenable",
+          gsrc.count("self.btn_discussion.config(state=tk.NORMAL)") == 1
+          and "_on_done" in gsrc,
+          "the done callback re-enables both start buttons")
+
+    # 4. functional: the GUI override shape — a run whose CONFIG COPY
+    #    carries discussion_mode=True (while the saved setting may be
+    #    off) stays in the ungraded lane end to end
+    scfg = dict(cfg, discussion_mode=True, round_cap=3,
+                runs_dir=tempfile.mkdtemp(prefix="lcr605-"),
+                context_window=8192, chat_timeout_s=30)
+    rlogs = []
+    run = h.HarnessRun(scfg, "what books do you have?", "",
+                       rlogs.append, lambda: None)
+    PROSE = ("Here are the titles: Modern Python Cookbook, "
+             "Django 5 by Example.")
+    it = iter([PROSE])
+
+    def fake_chat(c, messages, timeout_s, tools=None):
+        return (next(it), {"prompt_tokens": 50,
+                           "completion_tokens": 20}, [])
+    real_chat, real_ident = h.transport.chat, h.transport.check_identity
+    h.transport.chat = fake_chat
+    h.transport.check_identity = lambda c, timeout_s=10: (True, "")
+    try:
+        run.run()
+    finally:
+        h.transport.chat = real_chat
+        h.transport.check_identity = real_ident
+    j = "\n".join(rlogs)
+    check("v0605:discussion-lane-functional",
+          "DISCUSSION MODE" in j and "DISCUSSION COMPLETE" in j
+          and "EXTRACTION FAIL" not in j and "RUN CLEAN" not in j,
+          "a config-copy discussion run stays in the ungraded lane")
+
+    # 5. the GUI wiring is exercised: on_discussion delegates to
+    #    on_run(discussion=True) and nothing else
+    check("v0605:delegation-shape",
+          "self.on_run(discussion=True)" in gsrc,
+          "on_discussion must delegate, not duplicate the gates")
+
+    # 6. version pin (newest fixture owns the exact pin)
+    check("v0605:version-bumped", h.APP_VERSION == "0.6.5",
           h.APP_VERSION)
 
 
