@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Agent tools: bounded, loud, workspace-confined execution.
 Every tool failure is returned as ERROR: text the model can read;
 nothing raises, nothing hangs, nothing leaves the workspace."""

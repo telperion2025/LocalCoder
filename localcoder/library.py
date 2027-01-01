@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Library retrieval: a local FTS5 index over a corpus of coding books,
 technical specifications, and source examples.
 

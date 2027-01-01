@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Application identity, defaults, and config persistence."""
 import json
 import os

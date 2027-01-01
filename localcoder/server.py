@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """llama-server lifecycle management: start, health-wait, stop.
 
 Doctrine applies to the server too: every failure is named in the log,
