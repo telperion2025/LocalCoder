@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Verification channels: bounded subprocess run, lint, and the
 self-test channel with verdict-line anti-rigging."""
 import os

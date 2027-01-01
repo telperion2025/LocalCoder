@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """HarnessRun: the worker thread driving rounds, the agent tool
 phase, and the verification pipeline. Transport calls go through the
 module attribute (transport.chat) so tests can patch them."""

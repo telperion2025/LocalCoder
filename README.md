@@ -941,3 +941,7 @@ v0.4.15 (run_command OS sandbox + CI):
   and the live macOS probe;
   mutation-tested: refusal bypass, profile network-rule removal, and
   Settings-registry key removal each produced a named FAIL.
+
+## Licence
+
+Copyright (c) 2026 Andrew Christison, under the MIT licence: see [LICENSE](LICENSE).

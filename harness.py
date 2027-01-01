@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """LocalCoder launcher. The implementation lives in the localcoder
 package; run this file to start the GUI."""
 try:

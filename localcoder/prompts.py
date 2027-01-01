@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Prompt construction: the contract, the agent addendum, the
 network policy clause, and per-round message assembly."""
 import re

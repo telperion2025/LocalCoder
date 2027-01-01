@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """LocalCoder: a round-loop coding harness for small local LLMs.
 This package re-exports the headless API; the GUI lives in
 localcoder.gui (imported only by the harness.py launcher) so tests

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Document import for the prompt (txt/md/json/htm/csv/py/pdf)."""
 import json
 import os

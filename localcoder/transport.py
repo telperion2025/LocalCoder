@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """HTTP transport to the llama-server / OpenAI-compatible endpoint."""
 import json
 import urllib.parse

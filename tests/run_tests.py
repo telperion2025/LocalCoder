@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """LocalCoder regression battery.
 
 Run from the repo root:  python3 tests/run_tests.py
